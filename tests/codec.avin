@@ -35,8 +35,8 @@ uvarBoundaries()
   var k = 1
   while k <= 8
     val top = pow2(7 * k) - 1
-    assertEq(uvarHex(top).byteLength, 2 * k, s"2^${7 * k} - 1")
-    assertEq(uvarHex(top + 1).byteLength, 2 * (k + 1), s"2^${7 * k}")
+    assertEqAt(uvarHex(top).byteLength, 2 * k, s"2^${7 * k} - 1")
+    assertEqAt(uvarHex(top + 1).byteLength, 2 * (k + 1), s"2^${7 * k}")
     assertEq(readUvar(uvarHex(top)), Ok(top))
     assertEq(readUvar(uvarHex(top + 1)), Ok(top + 1))
     k += 1
@@ -63,7 +63,7 @@ uvarBitsLimits()
 @test("uvar: a non-minimal encoding is W1001 in a control message")
 uvarNonMinimal()
   for hex in ["8000", "ff00", "818000", "ffffffffffffffff8000"]
-    assertEq(codeOf(readUvar(hex)), "W1001", hex)
+    assertEqAt(codeOf(readUvar(hex)), "W1001", hex)
 
 @test("uvar: a non-minimal encoding is Q1003 in a tree or parameter block, and W1008 in a batch")
 uvarNonMinimalCodes()
@@ -73,7 +73,7 @@ uvarNonMinimalCodes()
 @test("uvar: a truncated encoding is refused")
 uvarTruncated()
   for hex in ["", "80", "ff", "ffff"]
-    assertEq(codeOf(In(unhex(hex)).uvar()), "W1001", hex)
+    assertEqAt(codeOf(In(unhex(hex)).uvar()), "W1001", hex)
   assertEq(codeOf(In(unhex("80"), "Q1001").uvar()), "Q1001")
 
 @test("svar: zigzag maps 0, -1, 1, -2, 2 to 0, 1, 2, 3, 4")
@@ -90,10 +90,10 @@ svarBoundaries()
   while k <= 9
     val high = pow2(7 * k - 1) - 1
     val low = -pow2(7 * k - 1)
-    assertEq(svarHex(high).byteLength, 2 * k, s"2^${7 * k - 1} - 1")
-    assertEq(svarHex(high + 1).byteLength, 2 * (k + 1), s"2^${7 * k - 1}")
-    assertEq(svarHex(low).byteLength, 2 * k, s"-2^${7 * k - 1}")
-    assertEq(svarHex(low - 1).byteLength, 2 * (k + 1), s"-2^${7 * k - 1} - 1")
+    assertEqAt(svarHex(high).byteLength, 2 * k, s"2^${7 * k - 1} - 1")
+    assertEqAt(svarHex(high + 1).byteLength, 2 * (k + 1), s"2^${7 * k - 1}")
+    assertEqAt(svarHex(low).byteLength, 2 * k, s"-2^${7 * k - 1}")
+    assertEqAt(svarHex(low - 1).byteLength, 2 * (k + 1), s"-2^${7 * k - 1} - 1")
     for n in [high, high + 1, low, low - 1]
       assertEq(readSvar(svarHex(n)), Ok(n))
     k += 1
@@ -134,10 +134,10 @@ boolAndTag()
   assertEq(In(unhex("01")).bool(), Ok(true))
   assertEq(In(unhex("01")).tag(), Ok(true))
   for hex in ["02", "ff"]
-    assertEq(codeOf(In(unhex(hex)).bool()), "W1001", hex)
-    assertEq(codeOf(In(unhex(hex)).tag()), "W1001", hex)
-    assertEq(codeOf(In(unhex(hex), "Q1001").bool()), "Q1003", hex)
-    assertEq(codeOf(In(unhex(hex), "Q1001").tag()), "Q1003", hex)
+    assertEqAt(codeOf(In(unhex(hex)).bool()), "W1001", hex)
+    assertEqAt(codeOf(In(unhex(hex)).tag()), "W1001", hex)
+    assertEqAt(codeOf(In(unhex(hex), "Q1001").bool()), "Q1003", hex)
+    assertEqAt(codeOf(In(unhex(hex), "Q1001").tag()), "Q1003", hex)
 
 @test("str: empty, and UTF-8 round trips; invalid UTF-8 and a length past the payload are refused")
 strCases()

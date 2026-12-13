@@ -28,7 +28,7 @@ protocolCodes()
   for code in ["W1001", "W1003", "W1004", "W1007", "W1008"]
     val (_, fatal, retryable) = registered(code)
     assert(fatal, s"$code is fatal")
-    assertEq(Protocol(code, "x").retryable, retryable, code)
+    assertEqAt(Protocol(code, "x").retryable, retryable, code)
     assertEq(Protocol(code, "x").code, code)
 
 @test("every W code the client raises as an authentication failure is fatal and not retryable, as registered")
@@ -36,13 +36,13 @@ authCodes()
   for code in ["W3001", "W3002"]
     val (_, fatal, retryable) = registered(code)
     assert(fatal, s"$code is fatal")
-    assertEq(Auth(code, "x").retryable, retryable, code)
+    assertEqAt(Auth(code, "x").retryable, retryable, code)
     assertEq(Auth(code, "x").code, code)
 
 @test("a server error carries the server's retryable flag for every registered W code")
 serverCodes()
   for (code, _, retryable) in Registry
-    assertEq(serverError(code, retryable).retryable, retryable, code)
+    assertEqAt(serverError(code, retryable).retryable, retryable, code)
     assertEq(serverError(code, retryable).code, code)
 
 @test("the client's own failures: only the pool's waits are retryable")

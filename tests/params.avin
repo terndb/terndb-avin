@@ -53,7 +53,7 @@ private s(kind: int, args: Vector[long] = []) -> TernType = Scalar(kind, args)
 private one(t: TernType, v: TernValue) -> string = encodeParams([t], [[v]]) match
   Ok(b) ->
     val h = toHex(b)
-    assertEq(h.slice(0, 4), "0100", "the block's head")
+    assertEqAt(h.slice(0, 4), "0100", "the block's head")
     h.slice(4, h.byteLength)
   Err(e) -> fail(s"refused: $e")
 
@@ -151,7 +151,7 @@ decimalWideParam()
 @test("text and its kin: length then UTF-8, empty included")
 texts()
   for k in [8, 26, 28, 29]
-    assertEq(one(s(k), Text("é")), "02c3a9", s"kind $k")
+    assertEqAt(one(s(k), Text("é")), "02c3a9", s"kind $k")
   assertEq(one(s(64, [10]), Text("")), "00")
   assertEq(one(s(65, [3]), Text("ab ")), "03616220")
 

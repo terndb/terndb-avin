@@ -111,7 +111,7 @@ preparedParams()
 preparedParamsWrongMinor()
   for (name, minor) in [("prepared-params", long(0)), ("prepared", long(2))]
     val envs = envelopes(load(name)).getOrElse([])
-    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, minor)), "W1001", name)
+    assertEqAt(codeOf(Message.decode(envs(0).kind, envs(0).payload, minor)), "W1001", name)
 
 @test("execute-sql decodes to its stated fields")
 executeSql()
@@ -129,8 +129,8 @@ executeSql()
 sqlMessagesBelowOneTwo()
   for name in ["execute-sql", "prepare-sql"]
     val envs = envelopes(load(name)).getOrElse([])
-    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, 0)), "W1001", name)
-    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, 1)), "W1001", name)
+    assertEqAt(codeOf(Message.decode(envs(0).kind, envs(0).payload, 0)), "W1001", name)
+    assertEqAt(codeOf(Message.decode(envs(0).kind, envs(0).payload, 1)), "W1001", name)
   assertEq(roundTrip("prepare-sql"), [PrepareSql(7, "SELECT 1")])
 
 @test("params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)")

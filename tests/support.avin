@@ -84,12 +84,8 @@ hexOf(o: Out) -> string = toHex(o.toArray().toVector)
 unhex(text: string) -> Array[byte] =
   fromHex(text.replace(" ", "").replace("\n", "")).getOrElse(fail(s"not hexadecimal: $text")).toArray()
 
-// `assertEq` as the prelude has it; declaring the three-argument one below hides the prelude's.
-assertEq[T: Eq & Debug](actual: T, expected: T)
-  if actual != expected then fail(s"assertion failed: expected ${debug(expected)}, found ${debug(actual)}")
-
-// `assertEq`, naming the case that failed.
-assertEq[T: Eq & Debug](actual: T, expected: T, where: string)
+// The prelude's `assertEq`, naming the case that failed.
+assertEqAt[T: Eq & Debug](actual: T, expected: T, where: string)
   if actual != expected then fail(s"$where: expected ${debug(expected)}, found ${debug(actual)}")
 
 // The code of a failure, or "ok".

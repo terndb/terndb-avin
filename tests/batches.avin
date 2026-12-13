@@ -366,7 +366,7 @@ nonZeroPadding()
   for at in [10, 30]
     val p = good()
     p(at) = byte(1)
-    assertEq(refusedWith(TextRow, p), "W1008", s"octet $at")
+    assertEqAt(refusedWith(TextRow, p), "W1008", s"octet $at")
 
 @test("V21: decreasing offsets are W1008")
 decreasingOffsets()
@@ -425,5 +425,5 @@ trailingAndTruncated()
   assertEq(refusedWith(TextRow, longer), "W1008")
   var cut = 0
   while cut < p.length
-    assertEq(refusedWith(TextRow, Array.tabulate[byte](cut, i -> p(i))), "W1008", s"cut at $cut")
+    assertEqAt(refusedWith(TextRow, Array.tabulate[byte](cut, i -> p(i))), "W1008", s"cut at $cut")
     cut += 1
