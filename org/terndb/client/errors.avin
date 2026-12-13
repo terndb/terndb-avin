@@ -1,0 +1,109 @@
+module org.terndb.client
+
+import avin.io.IoError
+import avin.net.tls.TlsError
+
+// What became of a request's transaction when it failed (§8.1 rule 6).
+data TxnState
+  // An implicit transaction rolled back, or a request outside any transaction.
+  Unaffected
+  // An explicit transaction that now takes only `Rollback`, `RollbackToSavepoint` or `Commit`.
+  Aborted
+  // The handle is released: a failed `Commit`, or a `Begin` that failed.
+  Closed
+
+// One entry of a server error: its stable code (`T1001`, `W2004`), the human text, the path into the
+// tree or parameter block, the details sorted by key, and the source span where one covers the node.
+data ErrorEntry(
+    code: string,
+    message: string,
+    path: string,
+    details: Vector[(string, string)],
+    span: Option[(long, long)]
+)
+
+// The server's `Error` message (§8.1): `entries(0)` is the primary error.
+data ServerError(
+    entries: Vector[ErrorEntry],
+    retryable: bool,
+    txnState: TxnState,
+    txid: Option[long],
+    tuple: Option[long]
+)
+
+impl ServerError
+  code -> string = entries(0).code
+
+  message -> string = entries(0).message
+
+impl Display for ServerError
+  display(out: Writer, spec: FormatSpec) = out.writeField(s"$code: $message", spec)
+
+// Why an operation on the database failed. Every failure has a stable `code`: the server's own, or
+// the `W` code of the protocol rule the client found broken.
+data TernError
+  // The server refused the request or the connection.
+  Server(error: ServerError)
+  // The peer broke the protocol; `code` is the rule's (`W1001`, `W1007`, `W1008`, ...).
+  Protocol(rule: string, message: string)
+  // Authentication failed at the client: a SCRAM signature that does not verify, or a method the
+  // client did not offer or refuses (`W3001`, `W3002`).
+  Auth(rule: string, message: string)
+  // The socket failed, or closed with a request outstanding.
+  Io(error: IoError)
+  // The TLS handshake failed.
+  Tls(error: TlsError)
+  // The connection is closed: by `close`, by the server, or after a fatal error.
+  ConnectionClosed
+  // A connection setting that cannot be used.
+  Config(message: string)
+  // A parameter that cannot be encoded as the type the statement declares.
+  BadParam(index: int, message: string)
+  // A column that is missing, or cannot be read as the type asked for.
+  BadColumn(column: string, message: string)
+  // No pooled connection came free in time.
+  PoolTimedOut
+  // Every pooled connection is lent and the waiting line is full.
+  PoolBusy
+  // The pool is closed.
+  PoolClosed
+
+impl TernError
+  // The stable code: the server's `entries(0).code`, the broken rule's, or the client's own for
+  // failures that never reached the protocol (`C0001` and up).
+  code -> string = self match
+    Server(e) -> e.code
+    Protocol(c, _) -> c
+    Auth(c, _) -> c
+    Io(_) -> "C0001"
+    Tls(_) -> "C0002"
+    ConnectionClosed -> "C0003"
+    Config(_) -> "C0004"
+    BadParam(_, _) -> "C0005"
+    BadColumn(_, _) -> "C0006"
+    PoolTimedOut -> "C0007"
+    PoolBusy -> "C0008"
+    PoolClosed -> "C0009"
+
+  // Whether the request had no effect and may be sent again (§8.1 rule 5).
+  retryable -> bool = self match
+    Server(e) -> e.retryable
+    PoolTimedOut | PoolBusy -> true
+    _ -> false
+
+impl Display for TernError
+  display(out: Writer, spec: FormatSpec) = out.writeField(describe(self), spec)
+
+private describe(e: TernError) -> string = e match
+  Server(s) -> s"${s.code}: ${s.message}"
+  Protocol(c, m) -> s"$c: the server broke the protocol: $m"
+  Auth(c, m) -> s"$c: authentication failed: $m"
+  Io(io) -> s"C0001: $io"
+  Tls(t) -> s"C0002: $t"
+  ConnectionClosed -> "C0003: the connection is closed"
+  Config(m) -> s"C0004: $m"
+  BadParam(i, m) -> s"C0005: parameter $i: $m"
+  BadColumn(c, m) -> s"C0006: column `$c`: $m"
+  PoolTimedOut -> "C0007: no pooled connection came free in time"
+  PoolBusy -> "C0008: the pool's waiting line is full"
+  PoolClosed -> "C0009: the pool is closed"

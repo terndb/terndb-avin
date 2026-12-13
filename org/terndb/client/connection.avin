@@ -1,0 +1,491 @@
+module org.terndb.client
+
+// A connection: the transport (a Unix-domain socket, or TCP with direct TLS 1.3 and ALPN `terndb`),
+// the preface and handshake (§2), and requests run one at a time, each on a new stream.
+
+import avin.crypto.{constantTimeEquals, hmacSha256, pbkdf2HmacSha256, sha256}
+import avin.encoding.{fromBase64, toBase64}
+import avin.io.IoError
+import avin.net.{StreamReader, StreamWriter, TcpStream, UnixStream}
+import avin.net.tls.{Tls13, TlsClient, TlsStream}
+import avin.random.SecureRandom
+
+// Where and how to connect. `socket` names a Unix-domain socket; otherwise `host` and `port` are
+// reached over TCP with TLS 1.3, trusting the machine's authorities and `trustedPem`. `methods` are
+// the authentication methods offered, most preferred first: `scram-sha-256` (with `password`),
+// `token` (with `token`) and `peer` (Unix only).
+data TernConfig(
+    socket: Option[string] = None,
+    host: string = "localhost",
+    port: int = 7365,
+    user: string = "terndb",
+    database: string = "terndb",
+    password: Option[string] = None,
+    token: Option[string] = None,
+    methods: Vector[string] = ["scram-sha-256"],
+    application: string = "",
+    trustedPem: Option[string] = None,
+    maxFrameSize: long = 1048576,
+    defaults: SessionDefaults = SessionDefaults(),
+    // The wire versions offered: `[(major, max_minor)]`, majors descending.
+    wireVersions: Vector[(long, long)] = [(1, 0)],
+    treeVersions: Vector[(long, long)] = [(1, 1)]
+)
+
+// What the handshake settled: the versions, the server's limits, and its identity.
+data Session(
+    wireMajor: long,
+    wireMinor: long,
+    treeMajor: long,
+    treeMinor: long,
+    serverVersion: string,
+    connectionId: long,
+    replica: bool,
+    maxInFlight: long,
+    maxOpenTxns: long,
+    maxMessageSize: long,
+    catalogVersion: long
+)
+
+// A connection to TernDB. It belongs to one thread at a time; a pool lends it out.
+class Connection(
+    private val input: StreamReader,
+    private val output: StreamWriter,
+    val config: TernConfig
+)
+  private val decoder = Decoder(true)
+  private var serverMaxFrame: long = DefaultMaxFrame
+  private var lastId: long = 0
+  private var nextTxn: long = 0
+  private var nextHandle: long = 0
+  var session: Option[Session] = None
+  // Set once the connection can carry no more requests.
+  var isBroken = false
+  var isClosed = false
+  // The `Goodbye` the server sent, if any.
+  var goodbye: Option[(string, string)] = None
+
+  // A new request id, greater than every one used (§1.5 rule 1).
+  newStream() -> long
+    lastId += 1
+    lastId
+
+  // A transaction handle not in use.
+  newTxn() -> long
+    nextTxn += 1
+    nextTxn
+
+  newHandle() -> long
+    nextHandle += 1
+    nextHandle
+
+  // Sends `m` on `stream`, in frames within the server's limit.
+  send(stream: long, m: Message) -> Result[unit, TernError]
+    if isClosed || isBroken then return Err(ConnectionClosed)
+    val out = Out()
+    for f in framesOf(m.kind, stream, m.encode(), serverMaxFrame) do out.raw(f.encode())
+    writeRaw(out.toArray())
+
+  // Sends octets as they are.
+  writeRaw(bytes: Array[byte]) -> Result[unit, TernError] = output.write(bytes) match
+    Ok(_) -> Ok(())
+    Err(e) ->
+      isBroken = true
+      Err(Io(e))
+
+  // The next message from the server. Messages on stream 0 other than the ones the handshake waits
+  // for are handled here: a `Pong` is dropped, a `Goodbye` recorded, and an `Error` is fatal.
+  receive() -> Result[Envelope, TernError]
+    while true
+      decoder.next().mapErr(e -> broken(e))? match
+        Some(env) ->
+          if env.stream == 0 && env.kind == TypeError
+            val m = Message.decode(env.kind, env.payload).mapErr(e -> broken(e))?
+            isBroken = true
+            if m is ErrorMessage(e) then return Err(Server(e))
+          if env.stream == 0 && env.kind == TypeGoodbye
+            if Message.decode(env.kind, env.payload).mapErr(e -> broken(e))? is Goodbye(code, message, _)
+              goodbye = Some((code, message))
+          elif env.stream == 0 && env.kind == TypePong then ()
+          else return Ok(env)
+        None ->
+          val bytes = input.read(65536) match
+            Ok(b) -> b
+            Err(e) -> return Err(broken(Io(e)))
+          if bytes.length == 0
+            isBroken = true
+            return Err(decoder.endedNow().getOrElse(ConnectionClosed))
+          decoder.feed(bytes)
+    Err(ConnectionClosed)
+
+  private broken(e: TernError) -> TernError
+    isBroken = true
+    e
+
+  // The next message on `stream`; a response on any other is `W1001` (§1.5 rule 5).
+  receiveOn(stream: long) -> Result[Message, TernError]
+    val env = receive()?
+    if env.stream != stream then return Err(broken(Protocol("W1001", s"a response on stream ${env.stream}, which is not open")))
+    Message.decode(env.kind, env.payload).mapErr(e -> broken(e))
+
+  // Runs the handshake (§2.1).
+  handshake() -> Result[unit, TernError]
+    val c = config
+    if c.methods.isEmpty then return Err(Config("no authentication method offered"))
+    writeRaw(Preface.toArray())?
+    val scram = if c.methods(0).startsWith("scram-sha-256") then Some(Scram(c.user, c.password.getOrElse(""))) else None
+    val initial: Option[Vector[byte]] = scram match
+      Some(s) -> Some(s.first.bytes)
+      None -> if c.methods(0) == "token" then c.token.map(t -> t.bytes) else None
+    send(0, ClientHello(c.wireVersions, c.treeVersions, c.user, c.database, c.application, c.methods, initial, c.maxFrameSize, c.defaults, []))?
+    decoder.maxFrame = c.maxFrameSize
+    val hello = receiveOn(0)? match
+      ServerHello(wm, wn, tm, tn, version, maxFrame, method, data, _) ->
+        if !offered(c.wireVersions, wm, wn) || !offered(c.treeVersions, tm, tn) then return Err(
+          broken(Protocol("W1001", s"the server chose wire $wm.$wn, tree $tm.$tn, which were not offered"))
+        )
+        if !c.methods.contains(method) then return Err(broken(Auth("W3002", s"the server chose `$method`, which was not offered")))
+        if maxFrame < 65536 || maxFrame > long(int.MaxValue) then return Err(broken(Protocol("W1001", s"a max_frame_size of $maxFrame")))
+        serverMaxFrame = maxFrame
+        (wm, wn, tm, tn, version, method, data)
+      m -> return Err(broken(Protocol("W1004", s"$m where ServerHello was expected")))
+    val (wm, wn, tm, tn, version, method, data) = hello
+    var verifier: Option[Scram] = None
+    if method.startsWith("scram-sha-256")
+      val s = if method == c.methods(0) then scram.getOrElse(Scram(c.user, c.password.getOrElse(""))) else Scram(c.user, c.password.getOrElse(""))
+      var serverFirst = data
+      if method != c.methods(0)
+        send(0, AuthResponse(s.first.bytes))?
+        serverFirst = receiveOn(0)? match
+          AuthChallenge(d) -> d
+          m -> return Err(broken(Protocol("W1004", s"$m where AuthChallenge was expected")))
+      val text = string.fromUtf8(serverFirst.toArray()).mapErr(_ -> broken(Auth("W3001", "a server-first message that is not UTF-8")))?
+      send(0, AuthResponse(s.final(text).mapErr(e -> broken(e))?.bytes))?
+      verifier = Some(s)
+    elif method == "token" && method != c.methods(0)
+      send(0, AuthResponse(c.token.getOrElse("").bytes))?
+    receiveOn(0)? match
+      Ready(id, role, inFlight, txns, maxMessage, _, catalog, final) ->
+        if maxMessage < 16777216 || inFlight < 16 || txns < 1 then return Err(broken(Protocol("W1001", "a Ready below the protocol's least limits")))
+        if verifier is Some(v)
+          v.verify(string.fromUtf8(final.toArray()).getOrElse("")).mapErr(e -> broken(e))?
+        session = Some(Session(wm, wn, tm, tn, version, id, role == 1, inFlight, txns, maxMessage, catalog))
+        Ok(())
+      m -> Err(broken(Protocol("W1004", s"$m where Ready was expected")))
+
+  // Sends `Ping` and waits for its `Pong`: a cheap check that the server answers.
+  ping() -> Result[unit, TernError]
+    val opaque = SecureRandom.nextLong()
+    send(0, Ping(opaque))?
+    while true
+      decoder.next().mapErr(e -> broken(e))? match
+        Some(env) ->
+          if env.stream == 0 && env.kind == TypePong
+            if Message.decode(env.kind, env.payload)? == Pong(opaque) then return Ok(())
+          elif env.stream == 0 && env.kind == TypeError
+            isBroken = true
+            if Message.decode(env.kind, env.payload)? is ErrorMessage(e) then return Err(Server(e))
+          elif env.stream != 0 then return Err(broken(Protocol("W1001", s"a response on stream ${env.stream} while idle")))
+        None ->
+          val bytes = input.read(65536).mapErr(e -> broken(Io(e)))?
+          if bytes.length == 0 then return Err(broken(ConnectionClosed))
+          decoder.feed(bytes)
+    Ok(())
+
+  // Runs the tree envelope `envelope` with `params`, encoded by the types it declares.
+  execute(envelope: Vector[byte], params: ToTern*) -> Result[QueryResult, TernError]
+    val types = envelopeParamTypes(envelope)?
+    val block = encodeParams(types, [params.map(p -> p.toTern)])?
+    start(Execute(0, None, ExecOptions(), envelope, block, None))?.collect()
+
+  // Runs the SQL text `sql` with `params` (their types taken from the values).
+  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError]
+    val values = params.map(p -> p.toTern)
+    val block = encodeParams(inferredTypes(values)?, [values])?
+    start(ExecuteSql(0, None, ExecOptions(), text, block, None))?.collect()
+
+  // Prepares the SQL text `sql` under a new handle.
+  prepareSql(text: string) -> Result[PreparedStatement, TernError]
+    val handle = newHandle()
+    prepared(handle, PrepareSql(handle, text))
+
+  // Prepares the tree envelope `envelope` under a new handle.
+  prepare(envelope: Vector[byte]) -> Result[PreparedStatement, TernError]
+    val handle = newHandle()
+    val stmt = prepared(handle, Prepare(handle, envelope))?
+    Ok(PreparedStatement(handle, stmt.shape, stmt.resultType, Some(envelopeParamTypes(envelope)?)))
+
+  private prepared(handle: long, m: Message) -> Result[PreparedStatement, TernError]
+    val stream = newStream()
+    send(stream, m)?
+    receiveOn(stream)? match
+      Prepared(shape, _, t) -> Ok(PreparedStatement(handle, shape, t, None))
+      ErrorMessage(e) -> Err(Server(e))
+      other -> Err(broken(Protocol("W1001", s"$other in answer to a prepare")))
+
+  // Runs a prepared statement with `params`.
+  executePrepared(stmt: PreparedStatement, params: ToTern*) -> Result[QueryResult, TernError]
+    val values = params.map(p -> p.toTern)
+    val types = stmt.paramTypes match
+      Some(t) -> t
+      None -> inferredTypes(values)?
+    val block = encodeParams(types, [values])?
+    start(ExecutePrepared(0, None, ExecOptions(), ByHandle(stmt.handle), block))?.collect()
+
+  // Releases a prepared statement's handle.
+  closePrepared(stmt: PreparedStatement) -> Result[unit, TernError] = simple(ClosePrepared(stmt.handle))
+
+  // Sends the request `m` (an `Execute`, `ExecuteSql` or `ExecutePrepared`) and reads its
+  // `ResultHeader`; the cursor reads the rest.
+  start(m: Message) -> Result[Cursor, TernError]
+    val stream = newStream()
+    send(stream, m)?
+    val credit = m match
+      Execute(_, _, o, _, _, _) -> o.credit
+      ExecutePrepared(_, _, o, _, _) -> o.credit
+      ExecuteSql(_, _, o, _, _, _) -> o.credit
+      _ -> None
+    val cursor = Cursor(self, stream, credit)
+    cursor.readHeader()?
+    Ok(cursor)
+
+  // A request answered by `Ok`.
+  simple(m: Message) -> Result[unit, TernError]
+    val stream = newStream()
+    send(stream, m)?
+    receiveOn(stream)? match
+      OkMessage -> Ok(())
+      ErrorMessage(e) -> Err(Server(e))
+      other -> Err(broken(Protocol("W1001", s"$other where Ok was expected")))
+
+  // Begins an explicit transaction.
+  begin(options: TxnOptions = TxnOptions()) -> Result[Transaction, TernError]
+    val txn = newTxn()
+    val stream = newStream()
+    send(stream, Begin(txn, options))?
+    receiveOn(stream)? match
+      TxnBegun(txid, snapshot, _) -> Ok(Transaction(self, txn, txid, snapshot))
+      ErrorMessage(e) -> Err(Server(e))
+      other -> Err(broken(Protocol("W1001", s"$other in answer to Begin")))
+
+  // Runs `f` in a transaction, committing where it succeeds and rolling back where it fails.
+  transaction[R](f: (Transaction) -> Result[R, TernError]) -> Result[R, TernError]
+    val t = begin()?
+    f(t) match
+      Ok(r) ->
+        t.commit()?
+        Ok(r)
+      Err(e) ->
+        if !isBroken then _ = t.rollback()
+        Err(e)
+
+  // Asks the outcome of the transaction `txid` (§5.6): 0 committed, 1 aborted, 2 in progress, with
+  // the commit number where committed.
+  transactionStatus(txid: long) -> Result[(int, Option[long]), TernError]
+    val stream = newStream()
+    send(stream, TransactionStatus(txid))?
+    receiveOn(stream)? match
+      TxnStatus(state, commit) -> Ok((state, commit))
+      ErrorMessage(e) -> Err(Server(e))
+      other -> Err(broken(Protocol("W1001", s"$other in answer to TransactionStatus")))
+
+  // Sends `Terminate` and closes; closing again does nothing.
+  close() -> Result[unit, TernError]
+    if isClosed then return Ok(())
+    if !isBroken then _ = send(0, Terminate)
+    isClosed = true
+    _ = output.close()
+    _ = input.close()
+    Ok(())
+
+private offered(versions: Vector[(long, long)], major: long, minor: long) -> bool =
+  versions.exists(v -> v.0 == major && minor <= v.1)
+
+// A statement prepared on the server: its handle, shape digest, result type, and the parameter
+// types it is encoded by where they are known.
+data PreparedStatement(handle: long, shape: Vector[byte], resultType: Option[TernType], paramTypes: Option[Vector[TernType]])
+
+// An explicit transaction on a connection (§5).
+class Transaction(val connection: Connection, val txn: long, val txid: long, val snapshot: long)
+  // Runs the tree envelope `envelope` in the transaction.
+  execute(envelope: Vector[byte], params: ToTern*) -> Result[QueryResult, TernError]
+    val block = encodeParams(envelopeParamTypes(envelope)?, [params.map(p -> p.toTern)])?
+    connection.start(Execute(txn, None, ExecOptions(), envelope, block, None))?.collect()
+
+  // Runs the SQL text `text` in the transaction.
+  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError]
+    val values = params.map(p -> p.toTern)
+    val block = encodeParams(inferredTypes(values)?, [values])?
+    connection.start(ExecuteSql(txn, None, ExecOptions(), text, block, None))?.collect()
+
+  // Commits, answering the commit number (absent for a transaction that wrote nothing).
+  commit() -> Result[Option[long], TernError]
+    val stream = connection.newStream()
+    connection.send(stream, Commit(txn))?
+    connection.receiveOn(stream)? match
+      TxnCommitted(_, commit) -> Ok(commit)
+      ErrorMessage(e) -> Err(Server(e))
+      other -> Err(Protocol("W1001", s"$other in answer to Commit"))
+
+  rollback() -> Result[unit, TernError] = connection.simple(Rollback(txn))
+
+  savepoint(name: string) -> Result[unit, TernError] = connection.simple(Savepoint(txn, name))
+
+  rollbackTo(name: string) -> Result[unit, TernError] = connection.simple(RollbackToSavepoint(txn, name))
+
+  release(name: string) -> Result[unit, TernError] = connection.simple(ReleaseSavepoint(txn, name))
+
+// The outcome of a statement: its transaction id and snapshot, shape digest, result type, rows,
+// one row count per parameter tuple, and the commit number of an implicit transaction that wrote.
+data QueryResult(
+    txid: long,
+    snapshot: long,
+    shape: Vector[byte],
+    resultType: Option[TernType],
+    rows: Vector[Row],
+    counts: Vector[long],
+    commit: Option[long]
+)
+
+// One request's responses, read as they arrive: the header, then batches, then the terminal message.
+class Cursor(val connection: Connection, val stream: long, private var credit: Option[long])
+  var txid: long = 0
+  var snapshot: long = 0
+  var shape: Vector[byte] = []
+  var resultType: Option[TernType] = None
+  var columns: Vector[string] = []
+  private var tree: Option[ColumnNode] = None
+  var done = false
+  var counts: Vector[long] = []
+  var commit: Option[long] = None
+
+  // Reads the `ResultHeader`, or the `Error` in its place.
+  readHeader() -> Result[unit, TernError]
+    connection.receiveOn(stream)? match
+      ResultHeader(id, snap, digest, t) ->
+        txid = id
+        snapshot = snap
+        shape = digest
+        resultType = t
+        if t is Some(ty)
+          val root = resultColumns(ty).mapErr(e -> fatal(e))?
+          tree = Some(root)
+          columns = root.ty match
+            RecordType(fields) -> fields.map(f -> f.0)
+            _ -> [""]
+        Ok(())
+      ErrorMessage(e) ->
+        done = true
+        Err(Server(e))
+      other -> Err(fatal(Protocol("W1001", s"$other where ResultHeader was expected")))
+
+  private fatal(e: TernError) -> TernError
+    connection.isBroken = true
+    e
+
+  // The rows of the next batch, or `None` once the request has completed.
+  nextBatch() -> Result[Option[Vector[Row]], TernError]
+    if done then return Ok(None)
+    connection.receiveOn(stream)? match
+      BatchMessage(payload) ->
+        val root = tree match
+          Some(r) -> r
+          None -> return Err(fatal(Protocol("W1008", "a Batch for a statement that returns no value")))
+        if credit.exists(left -> left <= 0) then return Err(fatal(Protocol("W1001", "a Batch that starts while the credit is spent")))
+        credit = credit.map(left -> left - long(payload.length))
+        val batch = decodeBatch(root, payload.toArray()).mapErr(e -> fatal(e))?
+        Ok(Some(batch.rows.map(v -> Row.of(columns, v))))
+      Complete(cs, c) ->
+        done = true
+        counts = cs
+        commit = c
+        Ok(None)
+      ErrorMessage(e) ->
+        done = true
+        Err(Server(e))
+      other -> Err(fatal(Protocol("W1001", s"$other inside a result")))
+
+  // Grants `octets` more credit (§7.2).
+  grant(octets: long) -> Result[unit, TernError]
+    credit = credit.map(left -> left + octets)
+    connection.send(stream, Credit(octets))
+
+  // Asks the server to stop the request (§7.3) and reads to its terminal message: the request ends
+  // with `cancelled`, or with its normal end where it finished first. Answers whether it was
+  // cancelled.
+  cancel() -> Result[bool, TernError]
+    if done then return Ok(false)
+    connection.send(stream, Cancel)?
+    while true
+      nextBatch() match
+        Ok(Some(_)) -> ()
+        Ok(None) -> return Ok(false)
+        Err(Server(e)) -> return Ok(true)
+        Err(e) -> return Err(e)
+    Ok(false)
+
+  // Reads every remaining batch.
+  collect() -> Result[QueryResult, TernError]
+    val rows = Buffer[Row]()
+    while true
+      nextBatch()? match
+        Some(batch) -> rows.addAll(batch)
+        None -> return Ok(QueryResult(txid, snapshot, shape, resultType, rows.toVector, counts, commit))
+    Ok(QueryResult(txid, snapshot, shape, resultType, rows.toVector, counts, commit))
+
+// Connects with `config` and runs the handshake.
+connect(config: TernConfig) -> Result[Connection, TernError]
+  val c = config.socket match
+    Some(path) ->
+      val unix = UnixStream.connect(path).mapErr(e -> Io(e))?
+      val (r, w) = unix.split()
+      Connection(r, w, config)
+    None ->
+      val tcp = TcpStream.connect(config.host, config.port).mapErr(e -> Io(e))?
+      val settings = config.trustedPem match
+        Some(pem) -> TlsClient().trust(pem)
+        None -> TlsClient()
+      val secured = TlsStream.client(tcp, config.host, settings.offer(["terndb"]).versions(Tls13, Tls13)).mapErr(e -> Tls(e))?
+      val (r, w) = secured.split()
+      Connection(r, w, config)
+  c.handshake() match
+    Ok(_) -> Ok(c)
+    Err(e) ->
+      c.isBroken = true
+      _ = c.close()
+      Err(e)
+
+// One SCRAM-SHA-256 exchange without channel binding (§2.4 rule 5): the user is sent in `n=`, and
+// the password is used as its UTF-8 octets, without SASLprep.
+private class Scram(private val user: string, private val password: string)
+  private val nonce = toBase64(SecureRandom.nextBytes(18).toVector)
+  private val firstBare = s"n=$user,r=$nonce"
+  private var serverSignature: Vector[byte] = []
+
+  first -> string = "n,," + firstBare
+
+  final(serverFirst: string) -> Result[string, TernError]
+    var combined = ""
+    var salt: Vector[byte] = []
+    var iterations = 0
+    for part in serverFirst.split(",")
+      if part.startsWith("r=") then combined = part.slice(2, part.byteLength)
+      elif part.startsWith("s=") then salt = fromBase64(part.slice(2, part.byteLength)).mapErr(_ -> Auth("W3001", "a SCRAM salt that is not base64"))?
+      elif part.startsWith("i=") then iterations = part.slice(2, part.byteLength).toIntOption().getOrElse(0)
+    if !combined.startsWith(nonce) || combined.byteLength <= nonce.byteLength then return Err(Auth("W3001", "the server's SCRAM nonce does not extend the client's"))
+    if iterations < 1 || salt.isEmpty then return Err(Auth("W3001", "a SCRAM server-first message without salt or iterations"))
+    val salted = pbkdf2HmacSha256(password.bytes, salt, iterations, 32)
+    val clientKey = hmacSha256(salted, "Client Key".bytes)
+    val storedKey = sha256(clientKey)
+    val withoutProof = "c=biws,r=" + combined
+    val authMessage = firstBare + "," + serverFirst + "," + withoutProof
+    val clientSignature = hmacSha256(storedKey, authMessage.bytes)
+    val proof = Vector.tabulate(clientKey.length, i -> byte(int(clientKey(i)) ^ int(clientSignature(i))))
+    serverSignature = hmacSha256(hmacSha256(salted, "Server Key".bytes), authMessage.bytes)
+    Ok(withoutProof + ",p=" + toBase64(proof))
+
+  verify(serverFinal: string) -> Result[unit, TernError]
+    if !serverFinal.startsWith("v=") then return Err(Auth("W3001", s"a SCRAM server-final message `$serverFinal`"))
+    val sent = fromBase64(serverFinal.slice(2, serverFinal.byteLength)).mapErr(_ -> Auth("W3001", "a SCRAM signature that is not base64"))?
+    if serverSignature.isEmpty || !constantTimeEquals(sent, serverSignature) then return Err(Auth("W3001", "the server's SCRAM signature is wrong"))
+    Ok(())

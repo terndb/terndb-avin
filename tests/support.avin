@@ -1,0 +1,89 @@
+module tests
+
+// A real server per test: `TERNDB_BIN` names the `terndb` executable and `TERNDB_TEST_DIR` a
+// directory for its socket. Without `TERNDB_BIN` the live tests pass without running.
+
+import avin.fs
+import avin.process
+import avin.process.{Child, Command}
+import avin.threads.sleep
+import avin.time.millis
+import org.terndb.client
+import org.terndb.client.{Connection, Out, TernConfig, TernError, TernType, Scalar, KindInt64}
+
+val TestPassword = "s3cret-pw"
+
+class Server(val child: Child, val socket: string)
+  config(password: string = TestPassword) -> TernConfig =
+    TernConfig(socket = Some(socket), password = Some(password))
+
+  connect() -> Result[Connection, TernError] = client.connect(config())
+
+  stop()
+    child.kill()
+    _ = fs.remove(socket)
+
+private var serial = 0
+
+// Whether a server is configured.
+live() -> bool = process.env("TERNDB_BIN").isDefined
+
+// A server on a fresh socket, ready to connect to.
+startServer(name: string) -> Server
+  val bin = process.env("TERNDB_BIN").getOrElse(fail("TERNDB_BIN is not set"))
+  val dir = process.env("TERNDB_TEST_DIR").getOrElse("/tmp")
+  serial += 1
+  val socket = s"$dir/t-$name-$serial.sock"
+  _ = fs.remove(socket)
+  val child = Command(bin, "serve", "--socket", socket).withEnv("TERNDB_PASSWORD", TestPassword).toFile("/dev/null").start().getOrElse(
+    fail("the server does not start")
+  )
+  var tries = 0
+  while tries < 200 && !fs.exists(socket)
+    sleep(millis(25))
+    tries += 1
+  Server(child, socket)
+
+// A `node`: its kind, then its payload as `bin`.
+node(kind: int, payload: Out) -> Out = Out().uvar(long(kind)).bin(payload.toArray())
+
+// The envelope of `Query(Values("v", columns, rows))` declaring `params`.
+valuesEnvelope(params: Vector[TernType], columns: Vector[(string, TernType)], rows: Vector[Vector[Out]]) -> Vector[byte]
+  val values = Out().str("v").uvar(long(columns.length))
+  for (name, t) in columns
+    values.str(name)
+    t.encode(values)
+  values.uvar(long(rows.length))
+  for row in rows
+    values.uvar(long(row.length))
+    for e in row do values.raw(e.toArray())
+  val statement = node(1, node(2, values))
+  val o = Out().uvar(1).uvar(0).uvar(long(params.length))
+  for p in params
+    o.u8(0)
+    p.encode(o)
+  o.raw(statement.toArray()).u8(0)
+  o.toArray().toVector
+
+// Expressions.
+param(index: int) -> Out = node(3, Out().uvar(long(index)))
+
+nullOf(t: TernType) -> Out = node(4, t.encode(Out()))
+
+int64Literal(n: long) -> Out = node(17, Scalar(KindInt64, []).encode(Out()).u64(n))
+
+textLiteral(s: string) -> Out = node(17, Scalar(8, []).encode(Out()).str(s))
+
+relationOf(rel: Out) -> Out = node(12, rel)
+
+// A `Values` relation node.
+valuesRel(binder: string, columns: Vector[(string, TernType)], rows: Vector[Vector[Out]]) -> Out
+  val values = Out().str(binder).uvar(long(columns.length))
+  for (name, t) in columns
+    values.str(name)
+    t.encode(values)
+  values.uvar(long(rows.length))
+  for row in rows
+    values.uvar(long(row.length))
+    for e in row do values.raw(e.toArray())
+  node(2, values)

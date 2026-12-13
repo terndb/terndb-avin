@@ -1,0 +1,480 @@
+module org.terndb.client
+
+// The message catalogue (§3): each message's payload as a value, with its encoding and decoding.
+// Both directions are here, so a test can decode and re-encode every golden vector.
+
+// Options of the connection's transactions (§3.4 `SessionDefaults`); an absent field takes the
+// server's default. `isolation` is 0 serializable, 1 snapshot, 2 read committed; `synchronous` is 0
+// off, 1 on, 2 remote, 3 remote apply.
+data SessionDefaults(
+    isolation: Option[int] = None,
+    synchronous: Option[int] = None,
+    lockTimeoutMs: Option[long] = None,
+    statementTimeoutMs: Option[long] = None,
+    replicaWaitTimeoutMs: Option[long] = None
+)
+
+// Options of one transaction (§3.5 `TxnOptions`), encoded as `SessionDefaults` is.
+data TxnOptions(
+    isolation: Option[int] = None,
+    synchronous: Option[int] = None,
+    readOnly: Option[bool] = None,
+    after: Option[long] = None,
+    lockTimeoutMs: Option[long] = None,
+    replicaWaitTimeoutMs: Option[long] = None,
+    maxLagMs: Option[long] = None
+)
+
+// Options of one execution (§3.5 `ExecOptions`): the initial credit in octets (absent: unlimited),
+// the most top-level rows per batch, the target batch size, and a statement timeout.
+data ExecOptions(
+    credit: Option[long] = None,
+    batchRows: Option[long] = None,
+    batchBytes: Option[long] = None,
+    statementTimeoutMs: Option[long] = None
+)
+
+// A statement registered or cached on the server (§3.5 `PlanRef`).
+data PlanRef
+  ByHandle(handle: long)
+  ByDigest(shape: Vector[byte])
+
+// A message's payload, by type.
+data Message
+  ClientHello(
+      wire: Vector[(long, long)],
+      tree: Vector[(long, long)],
+      user: string,
+      database: string,
+      application: string,
+      methods: Vector[string],
+      initial: Option[Vector[byte]],
+      maxFrameSize: long,
+      defaults: SessionDefaults,
+      compression: Vector[string]
+  )
+  AuthResponse(data: Vector[byte])
+  Terminate
+  Ping(opaque: long)
+  Prepare(handle: long, envelope: Vector[byte])
+  Execute(
+      txn: long,
+      implicit: Option[TxnOptions],
+      options: ExecOptions,
+      envelope: Vector[byte],
+      params: Vector[byte],
+      prepareAs: Option[long]
+  )
+  ExecutePrepared(txn: long, implicit: Option[TxnOptions], options: ExecOptions, plan: PlanRef, params: Vector[byte])
+  ClosePrepared(handle: long)
+  ExecuteSql(
+      txn: long,
+      implicit: Option[TxnOptions],
+      options: ExecOptions,
+      sql: string,
+      params: Vector[byte],
+      prepareAs: Option[long]
+  )
+  PrepareSql(handle: long, sql: string)
+  Begin(txn: long, options: TxnOptions)
+  Commit(txn: long)
+  Rollback(txn: long)
+  Savepoint(txn: long, name: string)
+  RollbackToSavepoint(txn: long, name: string)
+  ReleaseSavepoint(txn: long, name: string)
+  TransactionStatus(txid: long)
+  Cancel
+  Credit(octets: long)
+  ServerHello(
+      wireMajor: long,
+      wireMinor: long,
+      treeMajor: long,
+      treeMinor: long,
+      serverVersion: string,
+      maxFrameSize: long,
+      authMethod: string,
+      authData: Vector[byte],
+      compression: string
+  )
+  AuthChallenge(data: Vector[byte])
+  Ready(
+      connectionId: long,
+      role: int,
+      maxInFlight: long,
+      maxOpenTxns: long,
+      maxMessageSize: long,
+      horizon: long,
+      catalogVersion: long,
+      authFinal: Vector[byte]
+  )
+  Pong(opaque: long)
+  Goodbye(code: string, message: string, graceMs: long)
+  Prepared(shape: Vector[byte], catalogVersion: long, resultType: Option[TernType])
+  ResultHeader(txid: long, snapshot: long, shape: Vector[byte], resultType: Option[TernType])
+  BatchMessage(payload: Vector[byte])
+  Complete(counts: Vector[long], commit: Option[long])
+  OkMessage
+  TxnBegun(txid: long, snapshot: long, effective: int)
+  TxnCommitted(txid: long, commit: Option[long])
+  TxnStatus(state: int, commit: Option[long])
+  ErrorMessage(error: ServerError)
+
+// The message types (§3.2).
+val TypeClientHello = 0x01
+val TypeAuthResponse = 0x02
+val TypeTerminate = 0x03
+val TypePing = 0x04
+val TypePrepare = 0x10
+val TypeExecute = 0x11
+val TypeExecutePrepared = 0x12
+val TypeClosePrepared = 0x13
+val TypeExecuteSql = 0x14
+val TypePrepareSql = 0x15
+val TypeBegin = 0x20
+val TypeCommit = 0x21
+val TypeRollback = 0x22
+val TypeSavepoint = 0x23
+val TypeRollbackToSavepoint = 0x24
+val TypeReleaseSavepoint = 0x25
+val TypeTransactionStatus = 0x26
+val TypeCancel = 0x30
+val TypeCredit = 0x31
+val TypeServerHello = 0x81
+val TypeAuthChallenge = 0x82
+val TypeReady = 0x83
+val TypePong = 0x84
+val TypeGoodbye = 0x85
+val TypePrepared = 0x90
+val TypeResultHeader = 0x91
+val TypeBatch = 0x92
+val TypeComplete = 0x93
+val TypeOk = 0x94
+val TypeTxnBegun = 0xA0
+val TypeTxnCommitted = 0xA1
+val TypeTxnStatus = 0xA2
+val TypeError = 0xC0
+
+// Whether `t` is a message type of the protocol.
+isKnownType(t: int) -> bool = t match
+  0x01 | 0x02 | 0x03 | 0x04 | 0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 -> true
+  0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x30 | 0x31 -> true
+  0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x90 | 0x91 | 0x92 | 0x93 | 0x94 -> true
+  0xA0 | 0xA1 | 0xA2 | 0xC0 -> true
+  _ -> false
+
+impl Message
+  // The message's type octet.
+  kind -> int = self match
+    ClientHello(_, _, _, _, _, _, _, _, _, _) -> TypeClientHello
+    AuthResponse(_) -> TypeAuthResponse
+    Terminate -> TypeTerminate
+    Ping(_) -> TypePing
+    Prepare(_, _) -> TypePrepare
+    Execute(_, _, _, _, _, _) -> TypeExecute
+    ExecutePrepared(_, _, _, _, _) -> TypeExecutePrepared
+    ClosePrepared(_) -> TypeClosePrepared
+    ExecuteSql(_, _, _, _, _, _) -> TypeExecuteSql
+    PrepareSql(_, _) -> TypePrepareSql
+    Begin(_, _) -> TypeBegin
+    Commit(_) -> TypeCommit
+    Rollback(_) -> TypeRollback
+    Savepoint(_, _) -> TypeSavepoint
+    RollbackToSavepoint(_, _) -> TypeRollbackToSavepoint
+    ReleaseSavepoint(_, _) -> TypeReleaseSavepoint
+    TransactionStatus(_) -> TypeTransactionStatus
+    Cancel -> TypeCancel
+    Credit(_) -> TypeCredit
+    ServerHello(_, _, _, _, _, _, _, _, _) -> TypeServerHello
+    AuthChallenge(_) -> TypeAuthChallenge
+    Ready(_, _, _, _, _, _, _, _) -> TypeReady
+    Pong(_) -> TypePong
+    Goodbye(_, _, _) -> TypeGoodbye
+    Prepared(_, _, _) -> TypePrepared
+    ResultHeader(_, _, _, _) -> TypeResultHeader
+    BatchMessage(_) -> TypeBatch
+    Complete(_, _) -> TypeComplete
+    OkMessage -> TypeOk
+    TxnBegun(_, _, _) -> TypeTxnBegun
+    TxnCommitted(_, _) -> TypeTxnCommitted
+    TxnStatus(_, _) -> TypeTxnStatus
+    ErrorMessage(_) -> TypeError
+
+  // The payload's encoding.
+  encode() -> Array[byte]
+    val o = Out()
+    self match
+      ClientHello(wire, tree, user, database, application, methods, initial, maxFrame, d, compression) ->
+        versions(o, wire)
+        versions(o, tree)
+        o.str(user).str(database).str(application)
+        strings(o, methods)
+        initial match
+          Some(b) -> o.u8(1).binV(b)
+          None -> o.u8(0)
+        o.uvar(maxFrame)
+        optEnum(o, d.isolation)
+        optEnum(o, d.synchronous)
+        o.optUvar(d.lockTimeoutMs).optUvar(d.statementTimeoutMs).optUvar(d.replicaWaitTimeoutMs)
+        strings(o, compression)
+      AuthResponse(data) -> o.binV(data)
+      Terminate -> ()
+      Ping(n) -> o.u64(n)
+      Prepare(h, envelope) -> o.uvar(h).binV(envelope)
+      Execute(txn, implicit, options, envelope, params, prepareAs) ->
+        head(o, txn, implicit, options)
+        o.binV(envelope).binV(params).optUvar(prepareAs)
+      ExecutePrepared(txn, implicit, options, plan, params) ->
+        head(o, txn, implicit, options)
+        plan match
+          ByHandle(h) -> o.uvar(0).uvar(h)
+          ByDigest(d) -> o.uvar(1).raw(d.toArray())
+        o.binV(params)
+      ClosePrepared(h) -> o.uvar(h)
+      ExecuteSql(txn, implicit, options, sql, params, prepareAs) ->
+        head(o, txn, implicit, options)
+        o.str(sql).binV(params).optUvar(prepareAs)
+      PrepareSql(h, sql) -> o.uvar(h).str(sql)
+      Begin(txn, t) ->
+        o.uvar(txn)
+        txnOptions(o, t)
+      Commit(txn) -> o.uvar(txn)
+      Rollback(txn) -> o.uvar(txn)
+      Savepoint(txn, name) -> o.uvar(txn).str(name)
+      RollbackToSavepoint(txn, name) -> o.uvar(txn).str(name)
+      ReleaseSavepoint(txn, name) -> o.uvar(txn).str(name)
+      TransactionStatus(txid) -> o.uvar(txid)
+      Cancel -> ()
+      Credit(n) -> o.uvar(n)
+      ServerHello(wm, wn, tm, tn, version, maxFrame, method, data, compression) ->
+        o.uvar(wm).uvar(wn).uvar(tm).uvar(tn).str(version).uvar(maxFrame).str(method).binV(data).str(compression)
+      AuthChallenge(data) -> o.binV(data)
+      Ready(id, role, inFlight, txns, maxMessage, horizon, catalog, final) ->
+        o.uvar(id).uvar(long(role)).uvar(inFlight).uvar(txns).uvar(maxMessage).uvar(horizon).uvar(catalog).binV(final)
+      Pong(n) -> o.u64(n)
+      Goodbye(code, message, grace) -> o.str(code).str(message).uvar(grace)
+      Prepared(shape, catalog, t) ->
+        o.raw(shape.toArray()).uvar(catalog)
+        optType(o, t)
+      ResultHeader(txid, snapshot, shape, t) ->
+        o.uvar(txid).uvar(snapshot).raw(shape.toArray())
+        optType(o, t)
+      BatchMessage(p) -> o.raw(p.toArray())
+      Complete(counts, commit) ->
+        o.uvar(long(counts.length))
+        for c in counts do o.uvar(c)
+        o.optUvar(commit)
+      OkMessage -> ()
+      TxnBegun(txid, snapshot, effective) -> o.uvar(txid).uvar(snapshot).uvar(long(effective))
+      TxnCommitted(txid, commit) -> o.uvar(txid).optUvar(commit)
+      TxnStatus(state, commit) -> o.uvar(long(state)).optUvar(commit)
+      ErrorMessage(e) -> errorPayload(o, e)
+    o.toArray()
+
+private versions(o: Out, vs: Vector[(long, long)])
+  o.uvar(long(vs.length))
+  for (major, minor) in vs do o.uvar(major).uvar(minor)
+
+private strings(o: Out, items: Vector[string])
+  o.uvar(long(items.length))
+  for s in items do o.str(s)
+
+private optEnum(o: Out, v: Option[int]) = o.optUvar(v.map(n -> long(n)))
+
+private optType(o: Out, t: Option[TernType]) = t match
+  Some(ty) -> ty.encode(o.u8(1))
+  None -> o.u8(0)
+
+private head(o: Out, txn: long, implicit: Option[TxnOptions], e: ExecOptions)
+  o.uvar(txn)
+  implicit match
+    Some(t) -> txnOptions(o.u8(1), t)
+    None -> o.u8(0)
+  o.optUvar(e.credit).optUvar(e.batchRows).optUvar(e.batchBytes).optUvar(e.statementTimeoutMs)
+
+private txnOptions(o: Out, t: TxnOptions)
+  optEnum(o, t.isolation)
+  optEnum(o, t.synchronous)
+  o.optBool(t.readOnly).optUvar(t.after).optUvar(t.lockTimeoutMs).optUvar(t.replicaWaitTimeoutMs).optUvar(t.maxLagMs)
+
+private errorPayload(o: Out, e: ServerError)
+  o.uvar(long(e.entries.length))
+  for entry in e.entries
+    o.str(entry.code).str(entry.message).str(entry.path)
+    o.uvar(long(entry.details.length))
+    for (k, v) in entry.details do o.str(k).str(v)
+    entry.span match
+      Some((s, t)) -> o.u8(1).uvar(s).uvar(t)
+      None -> o.u8(0)
+  o.bool(e.retryable)
+  o.uvar(e.txnState match
+    Unaffected -> 0
+    Aborted -> 1
+    Closed -> 2)
+  o.optUvar(e.txid).optUvar(e.tuple)
+
+object Message
+  // The message of type `kind` whose payload is `payload`, which must be exactly what its grammar
+  // consumes (§1.4 rule 4); any defect is `W1001`.
+  decode(kind: int, payload: Array[byte]) -> Result[Message, TernError]
+    val r = In(payload)
+    val m: Message = kind match
+      0x01 ->
+        val wire = versionsOf(r)?
+        val tree = versionsOf(r)?
+        val user = r.str()?
+        val database = r.str()?
+        val application = r.str()?
+        val methods = stringsOf(r)?
+        val initial = if r.tag()? then Some(r.binV()?) else None
+        val maxFrame = r.uvar()?
+        val d = SessionDefaults(optEnumOf(r, 3)?, optEnumOf(r, 4)?, r.optUvar()?, r.optUvar()?, r.optUvar()?)
+        if user.isEmpty || database.isEmpty || methods.isEmpty then return r.fail("an empty user, database or method list")
+        ClientHello(wire, tree, user, database, application, methods, initial, maxFrame, d, stringsOf(r)?)
+      0x02 -> AuthResponse(r.binV()?)
+      0x03 -> Terminate
+      0x04 -> Ping(r.u64()?)
+      0x10 -> Prepare(r.uvar()?, r.binV()?)
+      0x11 ->
+        val txn = r.uvar()?
+        val implicit = implicitOf(r)?
+        val options = execOptionsOf(r)?
+        Execute(txn, implicit, options, r.binV()?, r.binV()?, r.optUvar()?)
+      0x12 ->
+        val txn = r.uvar()?
+        val implicit = implicitOf(r)?
+        val options = execOptionsOf(r)?
+        val plan = r.ordinal(2, "PlanRef")? match
+          0 -> ByHandle(r.uvar()?)
+          _ -> ByDigest(r.bytes(32)?.toVector)
+        ExecutePrepared(txn, implicit, options, plan, r.binV()?)
+      0x13 -> ClosePrepared(r.uvar()?)
+      0x14 ->
+        val txn = r.uvar()?
+        val implicit = implicitOf(r)?
+        val options = execOptionsOf(r)?
+        ExecuteSql(txn, implicit, options, r.str()?, r.binV()?, r.optUvar()?)
+      0x15 -> PrepareSql(r.uvar()?, r.str()?)
+      0x20 -> Begin(r.uvar()?, txnOptionsOf(r)?)
+      0x21 -> Commit(r.uvar()?)
+      0x22 -> Rollback(r.uvar()?)
+      0x23 -> Savepoint(r.uvar()?, r.str()?)
+      0x24 -> RollbackToSavepoint(r.uvar()?, r.str()?)
+      0x25 -> ReleaseSavepoint(r.uvar()?, r.str()?)
+      0x26 -> TransactionStatus(r.uvar()?)
+      0x30 -> Cancel
+      0x31 -> Credit(r.uvar()?)
+      0x81 -> ServerHello(r.uvar()?, r.uvar()?, r.uvar()?, r.uvar()?, r.str()?, r.uvar()?, r.str()?, r.binV()?, r.str()?)
+      0x82 -> AuthChallenge(r.binV()?)
+      0x83 ->
+        val id = r.uvar()?
+        val role = r.uvar()?
+        if role > 1 then return r.fail(s"a role of $role")
+        Ready(id, int(role), r.uvar()?, r.uvar()?, r.uvar()?, r.uvar()?, r.uvar()?, r.binV()?)
+      0x84 -> Pong(r.u64()?)
+      0x85 -> Goodbye(r.str()?, r.str()?, r.uvar()?)
+      0x90 -> Prepared(r.bytes(32)?.toVector, r.uvar()?, optTypeOf(r)?)
+      0x91 -> ResultHeader(r.uvar()?, r.uvar()?, r.bytes(32)?.toVector, optTypeOf(r)?)
+      0x92 -> BatchMessage(r.bytes(r.remaining)?.toVector)
+      0x93 ->
+        val n = r.count()?
+        if n == 0 then return r.fail("a Complete with no counts")
+        val counts = Buffer[long]()
+        var i = 0
+        while i < n
+          counts.addOne(r.uvar()?)
+          i += 1
+        Complete(counts.toVector, r.optUvar()?)
+      0x94 -> OkMessage
+      0xA0 -> TxnBegun(r.uvar()?, r.uvar()?, r.ordinal(3, "isolation")?)
+      0xA1 -> TxnCommitted(r.uvar()?, r.optUvar()?)
+      0xA2 ->
+        val state = r.ordinal(3, "transaction state")?
+        val commit = r.optUvar()?
+        if (state == 0) != commit.isDefined then return r.fail("a TxnStatus whose commit does not match its state")
+        TxnStatus(state, commit)
+      0xC0 -> ErrorMessage(errorOf(r)?)
+      t -> return r.fail(s"an unknown message type $t")
+    r.end()?
+    Ok(m)
+
+private versionsOf(r: In) -> Result[Vector[(long, long)], TernError]
+  val n = r.count()?
+  if n == 0 then return r.fail("an empty version list")
+  val out = Buffer[(long, long)]()
+  var i = 0
+  while i < n
+    val major = r.uvar()?
+    val minor = r.uvar()?
+    if i > 0 && major >= out(i - 1).0 then return r.fail("version majors that are not strictly descending")
+    out.addOne((major, minor))
+    i += 1
+  Ok(out.toVector)
+
+private stringsOf(r: In) -> Result[Vector[string], TernError]
+  val n = r.count()?
+  val out = Buffer[string]()
+  var i = 0
+  while i < n
+    out.addOne(r.str()?)
+    i += 1
+  Ok(out.toVector)
+
+private optEnumOf(r: In, limit: int) -> Result[Option[int], TernError] =
+  if r.tag()? then Ok(Some(r.ordinal(limit, "enum")?)) else Ok(None)
+
+private optTypeOf(r: In) -> Result[Option[TernType], TernError]
+  if !r.tag()? then return Ok(None)
+  // A type that does not decode is `W1008` (§3.6 rule 1).
+  val typed = In(r.data, "W1008")
+  typed.at = r.at
+  val t = TernType.decode(typed)?
+  r.at = typed.at
+  Ok(Some(t))
+
+private implicitOf(r: In) -> Result[Option[TxnOptions], TernError] =
+  if r.tag()? then Ok(Some(txnOptionsOf(r)?)) else Ok(None)
+
+private execOptionsOf(r: In) -> Result[ExecOptions, TernError] =
+  Ok(ExecOptions(r.optUvar()?, r.optUvar()?, r.optUvar()?, r.optUvar()?))
+
+private txnOptionsOf(r: In) -> Result[TxnOptions, TernError] =
+  Ok(TxnOptions(optEnumOf(r, 3)?, optEnumOf(r, 4)?, r.optBool()?, r.optUvar()?, r.optUvar()?, r.optUvar()?, r.optUvar()?))
+
+private errorOf(r: In) -> Result[ServerError, TernError]
+  val n = r.count()?
+  if n == 0 then return r.fail("an Error with no entries")
+  val entries = Buffer[ErrorEntry]()
+  var i = 0
+  while i < n
+    val code = r.str()?
+    if !isErrorCode(code) then return r.fail(s"an error code `$code`")
+    val message = r.str()?
+    val path = r.str()?
+    val m = r.count()?
+    val details = Buffer[(string, string)]()
+    var j = 0
+    while j < m
+      val k = r.str()?
+      val v = r.str()?
+      if j > 0 && !(details(j - 1).0 < k) then return r.fail("error details not sorted by key with unique keys")
+      details.addOne((k, v))
+      j += 1
+    val span = if r.tag()?
+      val s = r.uvar()?
+      val e = r.uvar()?
+      if e < s then return r.fail("a span that ends before it starts")
+      Some((s, e))
+    else None
+    entries.addOne(ErrorEntry(code, message, path, details.toVector, span))
+    i += 1
+  val retryable = r.bool()?
+  val state = r.ordinal(3, "txn_state")? match
+    0 -> Unaffected
+    1 -> Aborted
+    _ -> Closed
+  Ok(ServerError(entries.toVector, retryable, state, r.optUvar()?, r.optUvar()?))
+
+// An area letter and four digits (§8.1 rule 1).
+private isErrorCode(code: string) -> bool
+  val b = code.bytes
+  b.length == 5 && int('A') <= int(b(0)) <= int('Z') && b.drop(1).forall(x -> int('0') <= int(x) <= int('9'))

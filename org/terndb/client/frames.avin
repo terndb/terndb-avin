@@ -1,0 +1,125 @@
+module org.terndb.client
+
+// Frames and messages (§1.2 to §1.5): the preface, the 16-octet frame header, and the reassembly of
+// a message from frames whose `MORE` flag is set on all but the last.
+
+import avin.collections.mutable
+
+// The client's preface, `TERNDB\r\n`.
+val Preface: Vector[byte] = "TERNDB\r\n".bytes
+
+// The frame size every side takes until the handshake sets one (§1.3 rule 3).
+val DefaultMaxFrame: long = 65536
+
+// One frame: its type, its `MORE` flag, its stream and its payload.
+data Frame(kind: int, more: bool, stream: long, payload: Vector[byte])
+
+impl Frame
+  // The frame's octets: the header, then the payload.
+  encode() -> Array[byte]
+    val o = Out().u32(long(payload.length)).u8(kind).u8(if more then 1 else 0).u16(0).u64(stream)
+    o.raw(payload.toArray())
+    o.toArray()
+
+// A whole message: its type, its stream and its reassembled payload.
+data Envelope(kind: int, stream: long, payload: Array[byte])
+
+// The frames of `kind` on `stream` carrying `payload`, each payload at most `maxFrame` octets; an
+// empty payload is one frame.
+framesOf(kind: int, stream: long, payload: Array[byte], maxFrame: long) -> Vector[Frame]
+  val out = Buffer[Frame]()
+  val size = int(if maxFrame > long(int.MaxValue) then long(int.MaxValue) else maxFrame)
+  var at = 0
+  while true
+    val n = if payload.length - at > size then size else payload.length - at
+    val chunk = Buffer[byte]()
+    var i = 0
+    while i < n
+      chunk.addOne(payload(at + i))
+      i += 1
+    at += n
+    out.addOne(Frame(kind, at < payload.length, stream, chunk.toVector))
+    if at >= payload.length then return out.toVector
+  out.toVector
+
+// Reads frames from octets as they arrive, in pieces of any size, and reassembles messages. It
+// checks each frame as the receiver `receiving` must (`true` for the client, which takes the
+// server-to-client types): the reserved field and flag bits, the type and its direction, the frame
+// size, and on each stream that a fragmented message keeps its type and that a `MORE` frame is not
+// empty.
+class Decoder(val receivingServerTypes: bool = true)
+  var maxFrame: long = DefaultMaxFrame
+  // The largest reassembled message taken; 0 is no limit.
+  var maxMessage: long = 0
+  private val pending = Buffer[byte]()
+  // The open fragmented message on each stream: its type and the payload so far.
+  private val open = mutable.Map[long, (int, Buffer[byte])]()
+
+  // Takes more octets.
+  feed(bytes: Array[byte])
+    var i = 0
+    while i < bytes.length
+      pending.addOne(bytes(i))
+      i += 1
+
+  // Whether a fragmented message is open on some stream.
+  midMessage -> bool = !open.isEmpty
+
+  // Whether octets of an incomplete frame are waiting.
+  midFrame -> bool = !pending.isEmpty
+
+  // The next whole frame, or `None` until enough octets have arrived.
+  nextFrame() -> Result[Option[Frame], TernError]
+    if pending.length < 16 then return Ok(None)
+    val h = In(Array.tabulate[byte](16, i -> pending(i)))
+    val length = h.u32()?
+    val kind = h.u8()?
+    val flags = h.u8()?
+    val reserved = h.u16()?
+    val stream = h.u64()?
+    if reserved != 0 then return h.fail("a non-zero reserved field")
+    if (flags & 0xfe) != 0 then return h.fail(s"flag bits $flags")
+    if !isKnownType(kind) then return h.fail(s"an unknown message type $kind")
+    if (kind >= 0x80) != receivingServerTypes then return h.fail(s"message type $kind in the wrong direction")
+    if length > maxFrame then return Err(Protocol("W1003", s"a frame of $length octets, over the limit of $maxFrame"))
+    val total = 16 + int(length)
+    if pending.length < total then return Ok(None)
+    val payload = Buffer[byte]()
+    var i = 16
+    while i < total
+      payload.addOne(pending(i))
+      i += 1
+    pending.trimStart(total)
+    Ok(Some(Frame(kind, (flags & 1) == 1, stream, payload.toVector)))
+
+  // The next whole message, or `None` until its last frame has arrived.
+  next() -> Result[Option[Envelope], TernError]
+    while true
+      val frame = nextFrame()? match
+        Some(f) -> f
+        None -> return Ok(None)
+      if frame.more && frame.payload.isEmpty then return Err(Protocol("W1007", "an empty frame with MORE set"))
+      open.get(frame.stream) match
+        Some((kind, so_far)) ->
+          if kind != frame.kind then return Err(
+            Protocol("W1007", s"a frame of type ${frame.kind} inside a message of type $kind on stream ${frame.stream}")
+          )
+          so_far.addAll(frame.payload)
+          if maxMessage > 0 && long(so_far.length) > maxMessage then return Err(Protocol("W1003", "a message over the limit"))
+          if !frame.more
+            open.remove(frame.stream)
+            return Ok(Some(Envelope(kind, frame.stream, so_far.toArray())))
+        None ->
+          if frame.more
+            val b = Buffer[byte]()
+            b.addAll(frame.payload)
+            open(frame.stream) = (frame.kind, b)
+          else return Ok(Some(Envelope(frame.kind, frame.stream, frame.payload.toArray())))
+    Ok(None)
+
+  // The failure for a connection that ended now (§1.5 rule 6): inside a frame is `W1001`, between
+  // the frames of a message `W1007`; `None` where it ended cleanly.
+  endedNow() -> Option[TernError] =
+    if midFrame then Some(Protocol("W1001", "the connection ended inside a frame"))
+    elif midMessage then Some(Protocol("W1007", "the connection ended between the frames of a message"))
+    else None

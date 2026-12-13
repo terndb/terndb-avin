@@ -1,0 +1,131 @@
+module tests
+
+// The wire golden vectors (`wire-protocol.md` §10.2), vendored from the TernDB repository under its
+// MIT licence: every `accept` vector decodes and re-encodes to the same octets, and every `reject`
+// vector is refused with its code.
+
+import avin.encoding.fromHex
+import avin.fs
+import org.terndb.client.{
+  Decoder,
+  Envelope,
+  Message,
+  Preface,
+  ResultHeader,
+  TernError,
+  decodeBatch,
+  framesOf,
+  resultColumns,
+  Record,
+  Relation,
+  Text,
+  Int
+}
+
+data Vector0(name: string, c2s: bool, expect: string, octets: Array[byte])
+
+private load(name: string) -> Vector0
+  val text = fs.readText(s"tests/vectors/wire/$name.txt").getOrElse("")
+  var c2s = false
+  var expect = ""
+  var hex = ""
+  for line in text.split("\n")
+    if line.startsWith("# direction:") then c2s = line.contains("c2s")
+    elif line.startsWith("# expect:") then expect = line.slice(10, line.byteLength).trim
+    elif !line.startsWith("#") then hex = hex + line.replace(" ", "").replace("\t", "")
+  Vector0(name, c2s, expect, fromHex(hex).getOrElse([]).toArray())
+
+// Every message of a vector, decoding frames as its receiver would.
+private envelopes(v: Vector0) -> Result[Vector[Envelope], TernError]
+  val d = Decoder(!v.c2s)
+  d.maxFrame = 1048576
+  d.feed(v.octets)
+  val out = Buffer[Envelope]()
+  while true
+    d.next()? match
+      Some(e) -> out.addOne(e)
+      None ->
+        assert(!d.midFrame && !d.midMessage, s"${v.name}: octets left over")
+        return Ok(out.toVector)
+  Ok(out.toVector)
+
+// Decodes every message of `name` and re-encodes it, unfragmented, to the vector's octets.
+private roundTrip(name: string) -> Vector[Message]
+  val v = load(name)
+  assert(v.expect.startsWith("accept"), s"$name is an accept vector")
+  val envs = envelopes(v).getOrElse([])
+  assert(!envs.isEmpty, s"$name holds a message")
+  val again = Buffer[byte]()
+  val messages = Buffer[Message]()
+  for e in envs
+    val m = Message.decode(e.kind, e.payload)
+    assert(m.isOk, s"$name: $m")
+    val msg = m.getOrElse(Message.Terminate)
+    messages.addOne(msg)
+    for f in framesOf(msg.kind, e.stream, msg.encode(), 1048576) do again.addAll(f.encode().toVector)
+  assert(again.toVector == v.octets.toVector, s"$name re-encodes to the same octets")
+  messages.toVector
+
+private refused(name: string) -> string
+  val v = load(name)
+  envelopes(v) match
+    Err(e) -> e.code
+    Ok(envs) ->
+      for e in envs
+        if Message.decode(e.kind, e.payload) is Err(err) then return err.code
+      "accepted"
+
+@test("every accept vector decodes and re-encodes to its octets")
+acceptVectors()
+  for name in [
+    "frame-header", "pong", "client-hello-scram", "client-hello-token", "server-hello", "ready",
+    "scram-exchange-c2s", "scram-exchange-s2c", "execute-autocommit", "execute-param-batch", "prepare",
+    "prepared", "execute-prepared-handle", "execute-prepared-digest", "begin", "txn-begun", "commit",
+    "txn-committed", "txn-committed-empty", "transaction-status", "txn-status-committed",
+    "txn-status-aborted", "txn-status-in-progress", "result-header", "batch", "batch-nullable",
+    "batch-nullable-no-null", "complete", "error-validation", "error-commit-unknown", "cancel",
+    "credit", "goodbye"
+  ]
+    roundTrip(name)
+
+@test("params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)")
+paramsTrailingOctets()
+  val envs = envelopes(load("params-trailing-octets")).getOrElse([])
+  assert(envs.length == 1)
+  assert(Message.decode(envs(0).kind, envs(0).payload).isOk)
+
+@test("a fragmented Execute reassembles into one message")
+fragmented()
+  val v = load("fragmented-execute")
+  val envs = envelopes(v).getOrElse([])
+  assert(envs.length == 1)
+  assert(Message.decode(envs(0).kind, envs(0).payload).isOk)
+
+@test("every reject vector is refused with its code")
+rejectVectors()
+  for (name, code) in [
+    ("frame-reserved-nonzero", "W1001"), ("frame-flag-bit1", "W1001"), ("frame-unknown-type", "W1001"),
+    ("frame-wrong-direction", "W1001"), ("fragment-type-change", "W1007"),
+    ("hello-versions-not-descending", "W1001"), ("uvar-non-minimal", "W1001")
+  ]
+    val got = refused(name)
+    assert(got == code, s"$name: refused with $got, expected $code")
+
+@test("the preface vector is the client's preface")
+preface()
+  assert(load("preface").octets.toVector == Preface)
+
+@test("the batch vector decodes by result-header's tree into section 6.6's two users")
+batchSixSix()
+  val header = envelopes(load("result-header")).getOrElse([])
+  val ty = Message.decode(header(0).kind, header(0).payload) match
+    Ok(ResultHeader(_, _, _, Some(t))) -> t
+    other -> fail(s"result-header: $other")
+  val root = resultColumns(ty).getOrElse(fail("no column tree"))
+  val batch = envelopes(load("batch")).getOrElse([])
+  val decoded = decodeBatch(root, batch(0).payload)
+  assert(decoded.isOk, s"$decoded")
+  val rows = decoded.getOrElse(fail("")).rows
+  assert(rows.length == 2)
+  assert(rows(0).field("name") == Some(Text("ann")))
+  assert(rows(1).field("name") == Some(Text("bo")))

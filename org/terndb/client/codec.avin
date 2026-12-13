@@ -1,0 +1,220 @@
+module org.terndb.client
+
+// The encoding primitives of the wire protocol (§1.6) and the query tree's (§12.1): fixed-width
+// little-endian integers, `uvar` (minimal unsigned LEB128), `svar` (zigzag, then `uvar`), `bool`,
+// `str`, `bin`, `opt` and `list`. A `uvar` is held as a `long`; one past 2^63 - 1 is refused, since
+// no count, handle or id the protocol carries comes near it.
+
+// `x` shifted right by `k` bits with zeros coming in at the top.
+private unsignedShift(x: long, k: long) -> long = (x >> k) & ((long(1) << (64 - k)) -% 1)
+
+// Bytes being put together for the wire.
+class Out()
+  private val bytes = Buffer[byte]()
+
+  u8(n: int) -> Out
+    bytes.addOne(byte(n & 0xff))
+    self
+
+  u16(n: int) -> Out
+    u8(n)
+    u8(n >> 8)
+
+  u32(n: long) -> Out
+    var i = 0
+    while i < 4
+      bytes.addOne(byte(int.wrap((n >> long(8 * i)) & 0xff)))
+      i += 1
+    self
+
+  u64(n: long) -> Out
+    var i = 0
+    while i < 8
+      bytes.addOne(byte(int.wrap((n >> long(8 * i)) & 0xff)))
+      i += 1
+    self
+
+  // `n`, which is not negative, as a minimal unsigned LEB128.
+  uvar(n: long) -> Out
+    require(n >= 0, "a uvar is not negative")
+    var rest = n
+    while rest >= 0x80
+      bytes.addOne(byte(int.wrap((rest & 0x7f) | 0x80)))
+      rest = rest >> 7
+    bytes.addOne(byte(int.wrap(rest)))
+    self
+
+  // `n` zigzagged, then as a `uvar`; the zigzag of a long is taken as unsigned bits, so the extreme
+  // values are written through their 63-bit halves.
+  svar(n: long) -> Out
+    if n >= 0 then uvarBits((n << 1)) else uvarBits(((-(n + 1)) << 1) | 1)
+
+  // `bits` as an unsigned 64-bit LEB128, its sign bit being the 64th bit.
+  private uvarBits(bits: long) -> Out
+    var rest = bits
+    while (rest & ~0x7f) != 0
+      bytes.addOne(byte(int.wrap((rest & 0x7f) | 0x80)))
+      rest = unsignedShift(rest, 7)
+    bytes.addOne(byte(int.wrap(rest)))
+    self
+
+  bool(b: bool) -> Out = u8(if b then 1 else 0)
+
+  str(s: string) -> Out
+    uvar(long(s.byteLength))
+    bytes.addAll(s.bytes)
+    self
+
+  bin(data: Array[byte]) -> Out
+    uvar(long(data.length))
+    raw(data)
+
+  binV(data: Vector[byte]) -> Out
+    uvar(long(data.length))
+    bytes.addAll(data)
+    self
+
+  raw(data: Array[byte]) -> Out
+    var i = 0
+    while i < data.length
+      bytes.addOne(data(i))
+      i += 1
+    self
+
+  optUvar(n: Option[long]) -> Out = n match
+    Some(v) -> u8(1).uvar(v)
+    None -> u8(0)
+
+  optBool(b: Option[bool]) -> Out = b match
+    Some(v) -> u8(1).bool(v)
+    None -> u8(0)
+
+  length -> int = bytes.length
+
+  toArray() -> Array[byte] = bytes.toArray()
+
+// A reader over a payload, refusing what is malformed with the code its caller names: `W1001` for
+// a control message, `W1008` inside a batch, `Q1001`/`Q1003` inside a tree or a parameter block.
+class In(val data: Array[byte], val code: string = "W1001")
+  var at = 0
+
+  remaining -> int = data.length - at
+
+  atEnd -> bool = at >= data.length
+
+  // Fails unless every octet has been read (§1.4 rule 4).
+  end() -> Result[unit, TernError] =
+    if at == data.length then Ok(()) else fail(s"${data.length - at} trailing octets")
+
+  fail[T](message: string) -> Result[T, TernError] = Err(Protocol(code, message))
+
+  // The canonical-encoding code that goes with this reader's malformation code.
+  private nonCanonical[T](message: string) -> Result[T, TernError] =
+    Err(Protocol(if code == "Q1001" then "Q1003" else code, message))
+
+  private need(n: int) -> Result[unit, TernError] =
+    if n < 0 || n > data.length - at then fail(s"the payload ends early: $n octets wanted, $remaining left") else Ok(())
+
+  u8() -> Result[int, TernError]
+    need(1)?
+    at += 1
+    Ok(int(data(at - 1)))
+
+  u16() -> Result[int, TernError]
+    need(2)?
+    at += 2
+    Ok(int(data(at - 2)) | (int(data(at - 1)) << 8))
+
+  u32() -> Result[long, TernError]
+    need(4)?
+    var n: long = 0
+    var i = 3
+    while i >= 0
+      n = (n << 8) | long(data(at + i))
+      i -= 1
+    at += 4
+    Ok(n)
+
+  // Eight octets as the bits of a long.
+  u64() -> Result[long, TernError]
+    need(8)?
+    var n: long = 0
+    var i = 7
+    while i >= 0
+      n = (n << 8) | long(data(at + i))
+      i -= 1
+    at += 8
+    Ok(n)
+
+  // A minimal unsigned LEB128 no greater than 2^63 - 1.
+  uvar() -> Result[long, TernError]
+    val bits = uvarBits()?
+    if bits < 0 then fail("a uvar past 2^63 - 1") else Ok(bits)
+
+  // A minimal unsigned LEB128 of up to 64 bits, as a long's bits.
+  uvarBits() -> Result[long, TernError]
+    var n: long = 0
+    var shift = 0
+    while true
+      if shift > 63 then return fail("a uvar longer than ten octets")
+      val b = u8()?
+      if shift == 63 && (b & 0x7e) != 0 then return fail("a uvar past 2^64 - 1")
+      n = n | (long(b & 0x7f) << long(shift))
+      if (b & 0x80) == 0
+        if b == 0 && shift > 0 then return nonCanonical("a non-minimal uvar")
+        return Ok(n)
+      shift += 7
+    Ok(n)
+
+  svar() -> Result[long, TernError]
+    val z = uvarBits()?
+    Ok((unsignedShift(z, 1)) ^ (-(z & 1)))
+
+  // A `uvar` that must fit in an int, as a count or length does.
+  count() -> Result[int, TernError]
+    val n = uvar()?
+    if n > long(int.MaxValue) then fail(s"a count of $n") else Ok(int(n))
+
+  bool() -> Result[bool, TernError] = u8()? match
+    0 -> Ok(false)
+    1 -> Ok(true)
+    b -> nonCanonical(s"a bool of $b")
+
+  // An `opt` tag: whether a value follows.
+  tag() -> Result[bool, TernError] = u8()? match
+    0 -> Ok(false)
+    1 -> Ok(true)
+    b -> nonCanonical(s"an opt tag of $b")
+
+  bytes(n: int) -> Result[Array[byte], TernError]
+    need(n)?
+    val out = Array.fill[byte](n, byte(0))
+    var i = 0
+    while i < n
+      out(i) = data(at + i)
+      i += 1
+    at += n
+    Ok(out)
+
+  bin() -> Result[Array[byte], TernError]
+    val n = count()?
+    bytes(n)
+
+  binV() -> Result[Vector[byte], TernError] = Ok(bin()?.toVector)
+
+  str() -> Result[string, TernError]
+    val raw = bin()?
+    utf8(raw)
+
+  utf8(raw: Array[byte]) -> Result[string, TernError] = string.fromUtf8(raw) match
+    Ok(s) -> Ok(s)
+    Err(_) -> fail("text that is not UTF-8")
+
+  optUvar() -> Result[Option[long], TernError] = if tag()? then Ok(Some(uvar()?)) else Ok(None)
+
+  optBool() -> Result[Option[bool], TernError] = if tag()? then Ok(Some(bool()?)) else Ok(None)
+
+  // An `enum` ordinal below `limit`.
+  ordinal(limit: int, what: string) -> Result[int, TernError]
+    val n = uvar()?
+    if n >= long(limit) then fail(s"$what ordinal $n") else Ok(int(n))

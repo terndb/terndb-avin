@@ -1,0 +1,360 @@
+module org.terndb.client
+
+// The nested result encoding (§6): a result type's column tree, and a `Batch` payload decoded and
+// checked against it into one value per top-level row. Every defect of a batch is `W1008`.
+
+// How a column node lays out its slots (§6.2).
+data Layout
+  Fixed(width: int)
+  Varbin
+  RelationCol
+  RecordCol
+  UnionCol
+
+// One node of a column tree: its layout, whether it carries validity, the type it holds (nullable
+// wrapper taken off), its children, and the names of a record's fields or a union's variants.
+class ColumnNode(
+    val layout: Layout,
+    val nullable: bool,
+    val ty: TernType,
+    val children: Vector[ColumnNode],
+    val names: Vector[string]
+)
+
+impl ColumnNode
+  // How many buffers the node has, validity included.
+  bufferCount -> int =
+    val own = layout match
+      Fixed(_) -> 1
+      Varbin -> 2
+      RelationCol -> 1
+      RecordCol -> 0
+      UnionCol -> 2
+    own + (if nullable then 1 else 0)
+
+  // The number of nodes in the tree under this one, itself included.
+  nodeCount -> int = 1 + children.foldLeft(0, (n, c) -> n + c.nodeCount)
+
+  // The number of buffers in the tree under this one.
+  totalBuffers -> int = bufferCount + children.foldLeft(0, (n, c) -> n + c.totalBuffers)
+
+object ColumnNode
+  // `Col(t)` (§6.2). A named catalog type, which a result never holds, is `W1008`.
+  of(t: TernType) -> Result[ColumnNode, TernError] = t match
+    NullableType(inner) -> shaped(inner, true)
+    other -> shaped(other, false)
+
+  private shaped(t: TernType, nullable: bool) -> Result[ColumnNode, TernError] = t match
+    Scalar(kind, args) -> Ok(ColumnNode(scalarLayout(kind, args), nullable, t, [], []))
+    UnknownType(_, _) -> Ok(ColumnNode(Varbin, nullable, t, [], []))
+    RecordType(fields) -> Ok(ColumnNode(RecordCol, nullable, t, fieldNodes(fields)?, fields.map(f -> f.0)))
+    UnionType(variants) -> Ok(ColumnNode(UnionCol, nullable, t, fieldNodes(variants)?, variants.map(f -> f.0)))
+    BagType(e) -> Ok(ColumnNode(RelationCol, nullable, t, [of(e)?], []))
+    ListType(e) -> Ok(ColumnNode(RelationCol, nullable, t, [of(e)?], []))
+    ArrayType(e, _) -> Ok(ColumnNode(RelationCol, nullable, t, [of(e)?], []))
+    MultirangeType(s) -> Ok(ColumnNode(RelationCol, nullable, t, [of(RangeType(s))?], []))
+    RangeType(s) ->
+      val bound = of(s.nullable)?
+      Ok(ColumnNode(RecordCol, nullable, t, [of(Scalar(KindUint8, []))?, bound, of(s.nullable)?], ["flags", "lower", "upper"]))
+    NullableType(_) -> Err(Protocol("W1008", "a nullable type around a nullable type"))
+    NamedType(_, schema, name) -> Err(Protocol("W1008", s"a result type holds the named type $schema.$name"))
+
+  private fieldNodes(fields: Vector[(string, TernType)]) -> Result[Vector[ColumnNode], TernError]
+    val out = Buffer[ColumnNode]()
+    for (_, t) in fields do out.addOne(of(t)?)
+    Ok(out.toVector)
+
+private scalarLayout(kind: int, args: Vector[long]) -> Layout = kind match
+  0 | 21 | 22 -> Fixed(1)
+  1 | 23 -> Fixed(2)
+  2 | 24 | 5 | 10 | 73 -> Fixed(4)
+  3 | 25 | 6 | 11 | 12 | 13 | 69 | 70 | 71 | 74 | 30 -> Fixed(8)
+  4 | 14 | 15 -> Fixed(16)
+  7 -> if args(0) <= 38 then Fixed(16) else Varbin
+  72 -> Fixed(12)
+  68 -> if args(0) == 16 then Fixed(8) else Fixed(16)
+  31 | 78 -> Fixed(18)
+  79 -> Fixed(6)
+  80 -> Fixed(8)
+  _ -> Varbin
+
+// The column tree of a result type, which must be a relation (§6.1 rule 1); its root is the element's.
+resultColumns(t: TernType) -> Result[ColumnNode, TernError] = t match
+  BagType(e) -> ColumnNode.of(e)
+  ListType(e) -> ColumnNode.of(e)
+  _ -> Err(Protocol("W1008", "a result type that is not a relation"))
+
+// A decoded batch: the parameter tuple it belongs to and its top-level rows.
+data DecodedBatch(tuple: long, rows: Vector[TernValue])
+
+// The buffers of one node, bound to the payload after their checks.
+private class Bound(val node: ColumnNode, val n: int)
+  var validity: Option[Array[byte]] = None
+  var values = Array.fill[byte](0, byte(0))
+  var offsets = Array.fill[int](0, 0)
+  var discriminants = Array.fill[int](0, 0)
+  var data = Array.fill[byte](0, byte(0))
+  var children: Vector[Bound] = []
+
+  valid(i: int) -> bool = validity match
+    None -> true
+    Some(v) -> (int(v(i / 8)) >> (i % 8)) & 1 == 1
+
+// Decodes the `Batch` payload `payload` by the column tree `root` (§6.4), checking every rule of §6.3,
+// §6.4 and §6.5 it can see.
+decodeBatch(root: ColumnNode, payload: Array[byte]) -> Result[DecodedBatch, TernError]
+  val r = In(payload, "W1008")
+  val tuple = r.uvar()?
+  val columns = r.count()?
+  if columns != root.nodeCount then return r.fail(s"column_count $columns, the tree has ${root.nodeCount}")
+  val lengths = Buffer[int]()
+  val nulls = Buffer[int]()
+  var i = 0
+  while i < columns
+    lengths.addOne(r.count()?)
+    nulls.addOne(r.count()?)
+    i += 1
+  val buffers = r.count()?
+  if buffers != root.totalBuffers then return r.fail(s"buffer_count $buffers, the tree has ${root.totalBuffers}")
+  val sizes = Buffer[int]()
+  i = 0
+  while i < buffers
+    sizes.addOne(r.count()?)
+    i += 1
+  padding(r)?
+  val chunks = Buffer[Array[byte]]()
+  for size in sizes
+    chunks.addOne(r.bytes(size)?)
+    padding(r)?
+  r.end()?
+  if lengths(0) < 1 then return r.fail("a batch of no rows")
+  val walk = Walk(lengths.toVector, nulls.toVector, chunks.toVector)
+  val bound = walk.bind(root, lengths(0))?
+  val rows = Buffer[TernValue]()
+  i = 0
+  while i < bound.n
+    rows.addOne(valueAt(bound, i))
+    i += 1
+  Ok(DecodedBatch(tuple, rows.toVector))
+
+// Zero octets to the next multiple of 8 from the payload's start.
+private padding(r: In) -> Result[unit, TernError]
+  while r.at % 8 != 0
+    if r.u8()? != 0 then return r.fail("a padding octet that is not zero")
+  Ok(())
+
+// The pre-order walk binding each node to its buffers.
+private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks: Vector[Array[byte]])
+  var node = 0
+  var buffer = 0
+
+  private fail[T](message: string) -> Result[T, TernError] = Err(Protocol("W1008", s"column $node: $message"))
+
+  private next() -> Array[byte]
+    buffer += 1
+    chunks(buffer - 1)
+
+  bind(c: ColumnNode, n: int) -> Result[Bound, TernError]
+    val b = Bound(c, n)
+    if lengths(node) != n then return fail(s"length ${lengths(node)}, its parent implies $n")
+    val nullCount = nulls(node)
+    if nullCount > n then return fail(s"null_count $nullCount over length $n")
+    if c.nullable
+      val v = next()
+      if nullCount == 0
+        if v.length != 0 then return fail("a validity buffer with null_count 0")
+      else
+        if v.length != (n + 7) / 8 then return fail(s"a validity buffer of ${v.length} octets for $n slots")
+        if n % 8 != 0 && (int(v(v.length - 1)) >> (n % 8)) != 0 then return fail("unused validity bits set")
+        var zeros = 0
+        var i = 0
+        while i < n
+          if (int(v(i / 8)) >> (i % 8)) & 1 == 0 then zeros += 1
+          i += 1
+        if zeros != nullCount then return fail(s"$zeros null slots, null_count says $nullCount")
+        b.validity = Some(v)
+    elif nullCount != 0 then return fail("a null in a non-nullable column")
+    node += 1
+    c.layout match
+      Fixed(w) ->
+        b.values = next()
+        if b.values.length != n * w then return fail(s"a values buffer of ${b.values.length} octets, $n slots of $w")
+        var i = 0
+        while i < n
+          if !b.valid(i)
+            var k = 0
+            while k < w
+              if int(b.values(i * w + k)) != 0 then return fail(s"slot $i is null and not all zero")
+              k += 1
+          i += 1
+      Varbin ->
+        b.offsets = offsetsOf(next(), n + 1)?
+        b.data = next()
+        checkOffsets(b, n)?
+        if b.data.length != b.offsets(n) then return fail(s"a data buffer of ${b.data.length} octets, the offsets end at ${b.offsets(n)}")
+        if isUtf8Kind(c.ty)
+          var i = 0
+          while i < n
+            if string.fromUtf8(slice(b.data, b.offsets(i), b.offsets(i + 1))).isErr then return fail(s"slot $i is not UTF-8")
+            i += 1
+      RelationCol ->
+        b.offsets = offsetsOf(next(), n + 1)?
+        checkOffsets(b, n)?
+        b.children = [bind(c.children(0), b.offsets(n))?]
+      RecordCol ->
+        val kids = Buffer[Bound]()
+        for child in c.children do kids.addOne(bind(child, n)?)
+        b.children = kids.toVector
+      UnionCol ->
+        val k = c.children.length
+        val w = if k <= 256 then 1 else 2
+        val d = next()
+        if d.length != n * w then return fail(s"a discriminants buffer of ${d.length} octets")
+        b.discriminants = Array.fill[int](n, 0)
+        b.offsets = offsetsOf(next(), n)?
+        val counts = Array.fill[int](k, 0)
+        var i = 0
+        while i < n
+          val disc = if w == 1 then int(d(i)) else int(d(2 * i)) | (int(d(2 * i + 1)) << 8)
+          if disc >= k then return fail(s"slot $i's discriminant $disc, the union has $k variants")
+          b.discriminants(i) = disc
+          if b.valid(i)
+            if b.offsets(i) != counts(disc) then return fail(s"slot $i's offset ${b.offsets(i)} is not canonical")
+            counts(disc) = counts(disc) + 1
+          else
+            if disc != 0 then return fail(s"null slot $i's discriminant is not 0")
+            if b.offsets(i) != counts(0) then return fail(s"slot $i's offset ${b.offsets(i)} is not canonical")
+          i += 1
+        val kids = Buffer[Bound]()
+        var j = 0
+        while j < k
+          kids.addOne(bind(c.children(j), counts(j))?)
+          j += 1
+        b.children = kids.toVector
+    Ok(b)
+
+  // `count` little-endian u32 offsets from `bytes`, which must hold exactly them.
+  private offsetsOf(bytes: Array[byte], count: int) -> Result[Array[int], TernError]
+    if bytes.length != count * 4 then return fail(s"an offsets buffer of ${bytes.length} octets, $count wanted")
+    val out = Array.fill[int](count, 0)
+    var i = 0
+    while i < count
+      val v = long(bytes(4 * i)) | (long(bytes(4 * i + 1)) << 8) | (long(bytes(4 * i + 2)) << 16) | (long(bytes(4 * i + 3)) << 24)
+      if v > long(int.MaxValue) then return fail(s"an offset of $v")
+      out(i) = int(v)
+      i += 1
+    Ok(out)
+
+  // Offsets that start at 0 and never decrease, with every null slot empty.
+  private checkOffsets(b: Bound, n: int) -> Result[unit, TernError]
+    if b.offsets(0) != 0 then return fail("offsets that do not start at 0")
+    var i = 0
+    while i < n
+      if b.offsets(i + 1) < b.offsets(i) then return fail(s"offsets that decrease at slot $i")
+      if !b.valid(i) && b.offsets(i + 1) != b.offsets(i) then return fail(s"null slot $i is not empty")
+      i += 1
+    Ok(())
+
+private isUtf8Kind(t: TernType) -> bool = t match
+  Scalar(k, _) -> k == KindText || k == KindVarchar || k == KindChar || k == KindJson || k == KindJsonb || k == KindXml || k == KindNumeric || (k == KindDecimal)
+  _ -> false
+
+private slice(a: Array[byte], from: int, until: int) -> Array[byte]
+  val out = Array.fill[byte](until - from, byte(0))
+  var i = from
+  while i < until
+    out(i - from) = a(i)
+    i += 1
+  out
+
+// The value of slot `i` of `b`.
+private valueAt(b: Bound, i: int) -> TernValue
+  if !b.valid(i) then return Null
+  val c = b.node
+  c.layout match
+    Fixed(w) -> fixedValue(c.ty, In(slice(b.values, i * w, (i + 1) * w), "W1008"))
+    Varbin -> varbinValue(c.ty, slice(b.data, b.offsets(i), b.offsets(i + 1)))
+    RelationCol ->
+      val items = Buffer[TernValue]()
+      var j = b.offsets(i)
+      while j < b.offsets(i + 1)
+        items.addOne(valueAt(b.children(0), j))
+        j += 1
+      Relation(items.toVector)
+    RecordCol ->
+      c.ty match
+        RangeType(_) -> Range(int(valueAt(b.children(0), i) match
+          Int(f) -> f
+          _ -> 0), valueAt(b.children(1), i), valueAt(b.children(2), i))
+        _ ->
+          val fields = Buffer[(string, TernValue)]()
+          var j = 0
+          while j < c.children.length
+            fields.addOne((c.names(j), valueAt(b.children(j), i)))
+            j += 1
+          Record(fields.toVector)
+    UnionCol ->
+      val d = b.discriminants(i)
+      Variant(c.names(d), d, valueAt(b.children(d), b.offsets(i)))
+
+private val two64: BigInt =BigInt(4294967296) * BigInt(4294967296)
+
+private unsigned64(n: long) -> BigInt = if n >= 0 then BigInt(n) else BigInt(n) + two64
+
+// A 128-bit little-endian two's-complement integer.
+private int128(r: In) -> BigInt
+  val lo = r.u64().getOrElse(0)
+  val hi = r.u64().getOrElse(0)
+  BigInt(hi) * two64 + unsigned64(lo)
+
+// A fixed slot's value; `r` holds exactly the slot's octets, so no read fails.
+private fixedValue(t: TernType, r: In) -> TernValue = t match
+  Scalar(kind, args) -> kind match
+    0 -> Bool(r.u8().getOrElse(0) != 0)
+    21 -> Int(long(signed(r.u8().getOrElse(0), 8)))
+    1 -> Int(long(signed(r.u16().getOrElse(0), 16)))
+    2 -> Int(long(int.wrap(r.u32().getOrElse(0))))
+    3 -> Int(r.u64().getOrElse(0))
+    22 -> Int(long(r.u8().getOrElse(0)))
+    23 -> Int(long(r.u16().getOrElse(0)))
+    24 -> Int(r.u32().getOrElse(0))
+    25 -> BigInteger(unsigned64(r.u64().getOrElse(0)))
+    4 -> BigInteger(int128(r))
+    5 -> Float(real.fromBits32(int.wrap(r.u32().getOrElse(0))))
+    6 -> Float(real.fromBits(r.u64().getOrElse(0)))
+    7 -> Decimal(BigDecimal(int128(r), int(args(1))))
+    10 -> DateValue(int.wrap(r.u32().getOrElse(0)))
+    11 | 69 -> TimeValue(r.u64().getOrElse(0))
+    12 | 70 -> Timestamp(r.u64().getOrElse(0))
+    13 | 71 -> Timestamptz(r.u64().getOrElse(0))
+    72 -> TimeTz(r.u64().getOrElse(0), int.wrap(r.u32().getOrElse(0)))
+    14 -> Interval(int.wrap(r.u32().getOrElse(0)), int.wrap(r.u32().getOrElse(0)), r.u64().getOrElse(0))
+    73 -> IntervalYm(int.wrap(r.u32().getOrElse(0)))
+    74 -> IntervalDt(r.u64().getOrElse(0))
+    30 -> Money(r.u64().getOrElse(0))
+    15 -> Uuid(r.data.toVector)
+    31 | 78 -> Inet(int(r.data(0)), int(r.data(1)), slice(r.data, 2, if int(r.data(0)) == 4 then 6 else 18).toVector)
+    79 | 80 -> MacAddress(r.data.toVector)
+    68 -> DecFloat(r.data.toVector)
+    k -> Raw(k, r.data.toVector)
+  UnknownType(k, _) -> Raw(k, r.data.toVector)
+  _ -> Raw(-1, r.data.toVector)
+
+private signed(v: int, bits: int) -> int = if v >= (1 << (bits - 1)) then v - (1 << bits) else v
+
+// A varbin slot's value.
+private varbinValue(t: TernType, octets: Array[byte]) -> TernValue = t match
+  Scalar(kind, _) -> kind match
+    8 | 26 | 28 | 29 | 64 | 65 -> Text(string.fromUtf8(octets).getOrElse(""))
+    9 | 66 | 67 -> Bytes(octets.toVector)
+    7 | 27 ->
+      val text = string.fromUtf8(octets).getOrElse("")
+      BigDecimal.parse(text) match
+        Some(d) -> Decimal(d)
+        None -> Text(text)
+    81 | 82 ->
+      val r = In(octets, "W1008")
+      Bits(int(r.u32().getOrElse(0)), r.bytes(r.remaining).getOrElse(octets).toVector)
+    k -> Raw(k, octets.toVector)
+  UnknownType(k, _) -> Raw(k, octets.toVector)
+  _ -> Raw(-1, octets.toVector)

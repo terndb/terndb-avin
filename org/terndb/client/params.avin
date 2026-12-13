@@ -1,0 +1,150 @@
+module org.terndb.client
+
+// Parameter blocks (§4.2): values encoded row-major by the statement's declared parameter types, as
+// the query tree's §12.6 encodes them. Where the types come from is kept here alone: a tree envelope
+// declares them itself, and for SQL text they are taken from the values until the server reports
+// them.
+
+// The declared parameter types of the tree envelope `envelope` (`uvar major, uvar minor,
+// list<ParamDecl>`), read from its head.
+envelopeParamTypes(envelope: Vector[byte]) -> Result[Vector[TernType], TernError]
+  val r = In(envelope.toArray(), "Q1001")
+  r.uvar()?
+  r.uvar()?
+  val n = r.count()?
+  val out = Buffer[TernType]()
+  var i = 0
+  while i < n
+    if r.tag()? then r.str()?
+    out.addOne(TernType.decode(r)?)
+    i += 1
+  Ok(out.toVector)
+
+// The types SQL parameters are sent as, taken from the values: `bool`, `int64`, `int128`,
+// `float64`, `decimal(38, s)`, `text` and `bytes`, each nullable where the value is null (a null
+// alone is a nullable `text`).
+inferredTypes(values: Vector[TernValue]) -> Result[Vector[TernType], TernError]
+  val out = Buffer[TernType]()
+  var i = 0
+  while i < values.length
+    val t: TernType = values(i) match
+      Null -> NullableType(Scalar(KindText, []))
+      Bool(_) -> Scalar(KindBool, [])
+      Int(_) -> Scalar(KindInt64, [])
+      BigInteger(_) -> Scalar(KindInt128, [])
+      Float(_) -> Scalar(KindFloat64, [])
+      Decimal(d) -> Scalar(KindDecimal, [38, long(if d.scale < 0 then 0 else d.scale)])
+      Text(_) -> Scalar(KindText, [])
+      Bytes(_) -> Scalar(KindBytes, [])
+      Uuid(_) -> Scalar(KindUuid, [])
+      DateValue(_) -> Scalar(KindDate, [])
+      Timestamp(_) -> Scalar(KindTimestamp, [])
+      Timestamptz(_) -> Scalar(KindTimestamptz, [])
+      v -> return Err(BadParam(i, s"no type can be inferred for $v; send it through a tree envelope"))
+    out.addOne(t)
+    i += 1
+  Ok(out.toVector)
+
+// A parameter block of the tuples `tuples`, each value encoded by `types`. A block with no
+// parameters is one empty tuple.
+encodeParams(types: Vector[TernType], tuples: Vector[Vector[TernValue]]) -> Result[Vector[byte], TernError]
+  val rows = if tuples.isEmpty then [Vector.empty[TernValue]()] else tuples
+  val o = Out().uvar(long(rows.length)).uvar(0)
+  for row in rows
+    if row.length != types.length then return Err(
+      BadParam(row.length, s"${row.length} values for ${types.length} declared parameters")
+    )
+    var i = 0
+    while i < row.length
+      encodeValue(o, types(i), row(i)).mapErr(m -> BadParam(i, m))?
+      i += 1
+  Ok(o.toArray().toVector)
+
+// `v` encoded as the type `t`.
+encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
+  t match
+    NullableType(inner) ->
+      if v == Null
+        o.u8(0)
+        return Ok(())
+      o.u8(1)
+      return encodeValue(o, inner, v)
+    _ -> ()
+  if v == Null then return Err("a null for a parameter that is not nullable")
+  (t, v) match
+    (Scalar(0, _), Bool(b)) -> o.bool(b)
+    (Scalar(21, _), Int(n)) -> fits(o, n, -128, 127, 1)?
+    (Scalar(1, _), Int(n)) -> fits(o, n, -32768, 32767, 2)?
+    (Scalar(2, _), Int(n)) -> fits(o, n, long(int.MinValue), long(int.MaxValue), 4)?
+    (Scalar(3, _), Int(n)) -> o.u64(n)
+    (Scalar(22, _), Int(n)) -> fits(o, n, 0, 255, 1)?
+    (Scalar(23, _), Int(n)) -> fits(o, n, 0, 65535, 2)?
+    (Scalar(24, _), Int(n)) -> fits(o, n, 0, 4294967295, 4)?
+    (Scalar(25, _), Int(n)) -> if n < 0 then return Err("a negative uint64") else o.u64(n)
+    (Scalar(4, _), Int(n)) -> o.u64(n).u64(if n < 0 then -1 else 0)
+    (Scalar(4, _), BigInteger(n)) -> int128(o, n)?
+    (Scalar(5, _), Float(x)) -> o.u32(long(x.toBits32) & 0xffffffff)
+    (Scalar(6, _), Float(x)) -> o.u64(x.toBits)
+    (Scalar(7, args), Decimal(d)) ->
+      if args(0) > 38 then o.str(d.toString())
+      else int128(o, d.round(int(args(1))).unscaled * pow10(int(args(1)) - d.round(int(args(1))).scale))?
+    (Scalar(7, args), Int(n)) -> if args(0) > 38 then o.str(s"$n") else int128(o, BigInt(n) * pow10(int(args(1))))?
+    (Scalar(k, _), Text(s)) if k == 8 || k == 26 || k == 28 || k == 29 || k == 64 || k == 65 || k == 27 -> o.str(s)
+    (Scalar(k, _), Bytes(b)) if k == 9 || k == 66 || k == 67 -> o.binV(b)
+    (Scalar(10, _), DateValue(d)) -> o.u32(long(d) & 0xffffffff)
+    (Scalar(k, _), TimeValue(n)) if k == 11 || k == 69 -> o.u64(n)
+    (Scalar(k, _), Timestamp(n)) if k == 12 || k == 70 -> o.u64(n)
+    (Scalar(k, _), Timestamptz(n)) if k == 13 || k == 71 -> o.u64(n)
+    (Scalar(14, _), Interval(m, d, us)) -> o.u32(long(m) & 0xffffffff).u32(long(d) & 0xffffffff).u64(us)
+    (Scalar(15, _), Uuid(b)) -> if b.length != 16 then return Err("a uuid of other than 16 octets") else o.raw(b.toArray())
+    (Scalar(30, _), Money(n)) -> o.u64(n)
+    (RecordType(fields), Record(values)) ->
+      if fields.length != values.length then return Err("a record of the wrong number of fields")
+      var i = 0
+      while i < fields.length
+        encodeValue(o, fields(i).1, values(i).1)?
+        i += 1
+    (UnionType(variants), Variant(_, ordinal, payload)) ->
+      if ordinal >= variants.length then return Err(s"variant $ordinal of ${variants.length}")
+      o.uvar(long(ordinal))
+      encodeValue(o, variants(ordinal).1, payload)?
+    (BagType(e), Relation(items)) -> relation(o, e, items)?
+    (ListType(e), Relation(items)) -> relation(o, e, items)?
+    (ArrayType(e, _), Relation(items)) -> relation(o, e, items)?
+    _ -> return Err(s"$v cannot be sent as $t")
+  Ok(())
+
+private relation(o: Out, e: TernType, items: Vector[TernValue]) -> Result[unit, string]
+  o.uvar(long(items.length))
+  for item in items do encodeValue(o, e, item)?
+  Ok(())
+
+private fits(o: Out, n: long, low: long, high: long, width: int) -> Result[unit, string]
+  if !(low <= n <= high) then return Err(s"$n is out of range")
+  var i = 0
+  while i < width
+    o.u8(int.wrap((n >> long(8 * i)) & 0xff))
+    i += 1
+  Ok(())
+
+private pow10(n: int) -> BigInt
+  var r = BigInt(1)
+  var i = 0
+  while i < n
+    r = r * BigInt(10)
+    i += 1
+  r
+
+// `n` as 16 little-endian two's-complement octets, refusing one that does not fit.
+private int128(o: Out, n: BigInt) -> Result[unit, string]
+  val two64 = BigInt(4294967296) * BigInt(4294967296)
+  val limit = two64 * BigInt(long.MaxValue) + (two64 - BigInt(1))
+  if n > limit || n < -(limit + BigInt(1)) then return Err("a value outside int128")
+  val m = if n < BigInt(0) then n + two64 * two64 else n
+  val hi = m / two64
+  val lo = m - hi * two64
+  o.u64(bitsOf(lo, two64)).u64(bitsOf(hi, two64))
+  Ok(())
+
+private bitsOf(n: BigInt, two64: BigInt) -> long =
+  if n > BigInt(long.MaxValue) then (n - two64).toLong else n.toLong

@@ -1,0 +1,179 @@
+module org.terndb.client
+
+// Values as results carry them and parameters take them. Each scalar kind has the variant that holds
+// it without loss; the date and time kinds keep the protocol's numbers, so `infinity` and
+// `-infinity` (the extreme values, §6.3 rule 2) stay what they are rather than becoming a calendar
+// date. A value is plain data, so a row can be handed to another thread.
+
+data TernValue
+  // A null.
+  Null
+  // `bool`.
+  Bool(value: bool)
+  // `int8`, `int16`, `int32`, `int64`, `uint8`, `uint16`, `uint32`.
+  Int(value: long)
+  // `int128` and `uint64`.
+  BigInteger(value: BigInt)
+  // `float32` and `float64`.
+  Float(value: real)
+  // `decimal(p, s)` and `numeric` (a special `numeric` value, `NaN` or an infinity, is `Text`).
+  Decimal(value: BigDecimal)
+  // `text`, `varchar`, `char`, `xml`, `json`, `jsonb`.
+  Text(value: string)
+  // `bytes`, `varbinary`, `binary`.
+  Bytes(value: Vector[byte])
+  // `date`: days since 1970-01-01; `int.MinValue` and `int.MaxValue` are `-infinity` and `infinity`.
+  DateValue(days: int)
+  // `time` of any precision: microseconds since midnight.
+  TimeValue(micros: long)
+  // `timestamp` of any precision: microseconds since 1970-01-01T00:00 civil; the extremes are the
+  // infinities.
+  Timestamp(micros: long)
+  // `timestamptz` of any precision: microseconds since the Unix epoch; the extremes are the
+  // infinities.
+  Timestamptz(micros: long)
+  // `timetz`: microseconds since midnight, and the offset in seconds east of UTC.
+  TimeTz(micros: long, offsetSeconds: int)
+  // `interval`: months, days and microseconds, each with its own sign.
+  Interval(months: int, days: int, micros: long)
+  // `interval_ym`: months.
+  IntervalYm(months: int)
+  // `interval_dt`: microseconds.
+  IntervalDt(micros: long)
+  // `uuid`: its 16 octets in RFC 9562 order.
+  Uuid(octets: Vector[byte])
+  // `money`: hundredths.
+  Money(cents: long)
+  // `inet` and `cidr`: the family (4 or 6), the prefix length and the address's octets.
+  Inet(family: int, prefix: int, address: Vector[byte])
+  // `macaddr` and `macaddr8`.
+  MacAddress(octets: Vector[byte])
+  // `bit` and `varbit`: the bit count and the bits, most significant first.
+  Bits(count: int, octets: Vector[byte])
+  // `decfloat(16)` and `decfloat(34)`: the IEEE 754-2008 BID octets, little-endian.
+  DecFloat(octets: Vector[byte])
+  // A record, its fields in order.
+  Record(fields: Vector[(string, TernValue)])
+  // A union's value: the variant's tag, its ordinal and its payload record.
+  Variant(tag: string, ordinal: int, value: TernValue)
+  // A `bag`, `list`, `array` or `multirange`.
+  Relation(items: Vector[TernValue])
+  // A `range`: its flags octet and its bounds, `Null` where one is infinite or the range empty.
+  Range(flags: int, lower: TernValue, upper: TernValue)
+  // A value of a kind this client does not know: the kind and its octets.
+  Raw(kind: int, octets: Vector[byte])
+
+impl TernValue
+  isNull -> bool = self == Null
+
+  // The record field `name`, where the value is a record holding one.
+  field(name: string) -> Option[TernValue] = self match
+    Record(fields) -> fields.find(f -> f.0 == name).map(f -> f.1)
+    _ -> None
+
+// A type a value can be read as.
+trait FromTern
+  static fromTern(v: TernValue) -> Option[Self]
+
+impl FromTern for TernValue
+  static fromTern(v: TernValue) -> Option[TernValue] = Some(v)
+
+impl FromTern for bool
+  static fromTern(v: TernValue) -> Option[bool] = v match
+    Bool(b) -> Some(b)
+    _ -> None
+
+impl FromTern for int
+  static fromTern(v: TernValue) -> Option[int] = v match
+    Int(n) if long(int.MinValue) <= n <= long(int.MaxValue) -> Some(int(n))
+    _ -> None
+
+impl FromTern for long
+  static fromTern(v: TernValue) -> Option[long] = v match
+    Int(n) -> Some(n)
+    Money(n) -> Some(n)
+    _ -> None
+
+impl FromTern for BigInt
+  static fromTern(v: TernValue) -> Option[BigInt] = v match
+    Int(n) -> Some(BigInt(n))
+    BigInteger(n) -> Some(n)
+    _ -> None
+
+impl FromTern for real
+  static fromTern(v: TernValue) -> Option[real] = v match
+    Float(x) -> Some(x)
+    _ -> None
+
+impl FromTern for BigDecimal
+  static fromTern(v: TernValue) -> Option[BigDecimal] = v match
+    Decimal(d) -> Some(d)
+    Int(n) -> Some(BigDecimal(n))
+    _ -> None
+
+impl FromTern for string
+  static fromTern(v: TernValue) -> Option[string] = v match
+    Text(s) -> Some(s)
+    _ -> None
+
+impl FromTern for Vector[byte]
+  static fromTern(v: TernValue) -> Option[Vector[byte]] = v match
+    Bytes(b) -> Some(b)
+    Uuid(b) -> Some(b)
+    Raw(_, b) -> Some(b)
+    _ -> None
+
+impl[T: FromTern] FromTern for Option[T]
+  static fromTern(v: TernValue) -> Option[Option[T]] = v match
+    Null -> Some(None)
+    other -> T.fromTern(other).map(t -> Some(t))
+
+impl[T: FromTern] FromTern for Vector[T]
+  static fromTern(v: TernValue) -> Option[Vector[T]] = v match
+    Relation(items) ->
+      val out = Buffer[T]()
+      for item in items
+        T.fromTern(item) match
+          Some(t) -> out.addOne(t)
+          None -> return None
+      Some(out.toVector)
+    _ -> None
+
+// A type a parameter can be made from.
+trait ToTern: Sendable
+  toTern -> TernValue
+
+impl ToTern for TernValue
+  toTern -> TernValue = self
+
+impl ToTern for bool
+  toTern -> TernValue = Bool(self)
+
+impl ToTern for int
+  toTern -> TernValue = Int(long(self))
+
+impl ToTern for long
+  toTern -> TernValue = Int(self)
+
+impl ToTern for BigInt
+  toTern -> TernValue = BigInteger(self)
+
+impl ToTern for real
+  toTern -> TernValue = Float(self)
+
+impl ToTern for BigDecimal
+  toTern -> TernValue = Decimal(self)
+
+impl ToTern for string
+  toTern -> TernValue = Text(self)
+
+impl ToTern for Vector[byte]
+  toTern -> TernValue = Bytes(self)
+
+impl[T: ToTern] ToTern for Option[T]
+  toTern -> TernValue = self match
+    Some(t) -> t.toTern
+    None -> Null
+
+impl[T: ToTern] ToTern for Vector[T]
+  toTern -> TernValue = Relation(map(t -> t.toTern))

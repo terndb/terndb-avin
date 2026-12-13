@@ -1,0 +1,76 @@
+module org.terndb.client
+
+// A row of a result: the top-level element's fields by name. A result whose element is not a record
+// has one column named "".
+data Row(columns: Vector[string], values: Vector[TernValue])
+
+impl Row
+  length -> int = values.length
+
+  indexOf(name: string) -> Option[int]
+    var i = 0
+    while i < columns.length
+      if columns(i) == name then return Some(i)
+      i += 1
+    None
+
+  // The value at `index`, read as `T`.
+  get[T: FromTern](index: int) -> Result[T, TernError]
+    if index < 0 || index >= values.length then return Err(BadColumn(s"#$index", s"the row has ${values.length} columns"))
+    readAs[T](columns(index), values(index))
+
+  // The value of the column `name`, read as `T`.
+  get[T: FromTern](name: string) -> Result[T, TernError] = indexOf(name) match
+    Some(i) -> readAs[T](columns(i), values(i))
+    None -> Err(BadColumn(name, "the result has no such column"))
+
+  // The row as a `T`, each field read from the column of its name.
+  decode[T: FromRow]() -> Result[T, TernError] = T.fromRow(self)
+
+object Row
+  // The row whose top-level value is `v`.
+  of(columns: Vector[string], v: TernValue) -> Row = v match
+    Record(fields) -> Row(columns, fields.map(f -> f.1))
+    other -> Row(columns, [other])
+
+private readAs[T: FromTern](column: string, v: TernValue) -> Result[T, TernError] = T.fromTern(v) match
+  Some(t) -> Ok(t)
+  None -> Err(BadColumn(column, if v == Null then "it is null; read it as an Option" else s"it holds $v, not the type asked for"))
+
+// A type a row can be read as. `derive FromRow` reads each field from the column named after it, or
+// the name its `@TernColumn` gives.
+trait FromRow
+  static fromRow(row: Row) -> Result[Self, TernError]
+
+// The column a field is read from, where it is not the field's own name.
+data TernColumn(name: string)
+
+impl Annotation for TernColumn
+
+derive FromRow for T
+  static fromRow(row: Row) -> Result[T, TernError] = T.build(RowReader(row))
+
+private class RowReader(val row: Row)
+  var cursor = 0
+
+private columnOf(f: FieldShape) -> string = f.annotation[TernColumn]() match
+  Some(c) -> c.name
+  None -> f.name
+
+impl ShapeBuilder[TernError] for RowReader
+  variant(t: TypeShape) -> Result[int, TernError] =
+    if t.variantCount == 1 then Ok(0) else Err(BadColumn(t.name, "a type of several variants cannot be read from a row"))
+
+  next(v: VariantShape) -> Result[Option[int], TernError]
+    while cursor < v.fieldCount
+      val f = v.fields(cursor)
+      cursor += 1
+      if row.indexOf(columnOf(f)).isDefined then return Ok(Some(f.index))
+    Ok(None)
+
+  duplicate(f: FieldShape) -> TernError = BadColumn(columnOf(f), "the column is read twice")
+
+impl RowReader
+  field[F: FromTern](f: FieldShape) -> Result[F, TernError] = row.get[F](columnOf(f))
+
+  missing[F: FromTern](f: FieldShape) -> Result[F, TernError] = Err(BadColumn(columnOf(f), "the result has no such column"))

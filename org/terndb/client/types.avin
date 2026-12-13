@@ -1,0 +1,181 @@
+module org.terndb.client
+
+// TernDB's types as the query tree encodes them (§12.3 of the query-tree spec): a `node` of a kind,
+// its payload's length, and the payload. A result type, a parameter's declared type and a
+// `Prepared` result type are all one of these.
+
+// A type. Scalars keep their kind and their `uvar` arguments (a decimal's precision and scale, a
+// `varchar`'s length); constructed types hold their parts. A kind this client does not know keeps
+// its payload's octets.
+data TernType
+  Scalar(kind: int, args: Vector[long])
+  RecordType(fields: Vector[(string, TernType)])
+  UnionType(variants: Vector[(string, TernType)])
+  BagType(element: TernType)
+  ListType(element: TernType)
+  NullableType(inner: TernType)
+  ArrayType(element: TernType, bound: long)
+  RangeType(subtype: TernType)
+  MultirangeType(subtype: TernType)
+  NamedType(kind: int, schema: string, name: string)
+  UnknownType(kind: int, payload: Vector[byte])
+
+// The scalar kinds, as `terndb.h`'s `TERNDB_TYPE_*` numbers them.
+val KindBool = 0
+val KindInt16 = 1
+val KindInt32 = 2
+val KindInt64 = 3
+val KindInt128 = 4
+val KindFloat32 = 5
+val KindFloat64 = 6
+val KindDecimal = 7
+val KindText = 8
+val KindBytes = 9
+val KindDate = 10
+val KindTime = 11
+val KindTimestamp = 12
+val KindTimestamptz = 13
+val KindInterval = 14
+val KindUuid = 15
+val KindInt8 = 21
+val KindUint8 = 22
+val KindUint16 = 23
+val KindUint32 = 24
+val KindUint64 = 25
+val KindJson = 26
+val KindNumeric = 27
+val KindJsonb = 28
+val KindXml = 29
+val KindMoney = 30
+val KindInet = 31
+val KindVarchar = 64
+val KindChar = 65
+val KindVarbinary = 66
+val KindBinary = 67
+val KindDecfloat = 68
+val KindTimeP = 69
+val KindTimestampP = 70
+val KindTimestamptzP = 71
+val KindTimetz = 72
+val KindIntervalYm = 73
+val KindIntervalDt = 74
+val KindCidr = 78
+val KindMacaddr = 79
+val KindMacaddr8 = 80
+val KindBit = 81
+val KindVarbit = 82
+
+// How many `uvar` arguments a scalar kind's payload holds, or -1 for a kind that is not a scalar of
+// the spec.
+private scalarArgs(kind: int) -> int = kind match
+  7 | 73 -> 2
+  74 -> 3
+  64 | 65 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 81 | 82 -> 1
+  k if 0 <= k <= 15 || 21 <= k <= 31 || 78 <= k <= 80 -> 0
+  _ -> -1
+
+impl TernType
+  // The type with a nullable wrapper taken off.
+  base -> TernType = self match
+    NullableType(t) -> t
+    t -> t
+
+  isNullable -> bool = self is NullableType(_)
+
+  // The type, nullable; a nullable type is itself.
+  nullable -> TernType = self match
+    NullableType(_) -> self
+    t -> NullableType(t)
+
+  // The canonical encoding, a `node`.
+  encode(out: Out) -> Out
+    val payload = Out()
+    val kind = self match
+      Scalar(k, args) ->
+        for a in args do payload.uvar(a)
+        k
+      RecordType(fields) ->
+        pairs(payload, fields)
+        16
+      UnionType(variants) ->
+        pairs(payload, variants)
+        17
+      BagType(e) ->
+        e.encode(payload)
+        18
+      ListType(e) ->
+        e.encode(payload)
+        19
+      NullableType(t) ->
+        t.encode(payload)
+        20
+      ArrayType(e, bound) ->
+        e.encode(payload).uvar(bound)
+        75
+      RangeType(t) ->
+        t.encode(payload)
+        76
+      MultirangeType(t) ->
+        t.encode(payload)
+        77
+      NamedType(k, schema, name) ->
+        payload.str(schema).str(name)
+        k
+      UnknownType(k, bytes) ->
+        payload.raw(bytes.toArray())
+        k
+    out.uvar(long(kind)).bin(payload.toArray())
+
+  // The type's encoding on its own.
+  bytes -> Array[byte] = encode(Out()).toArray()
+
+private pairs(out: Out, items: Vector[(string, TernType)])
+  out.uvar(long(items.length))
+  for (name, t) in items
+    out.str(name)
+    t.encode(out)
+
+object TernType
+  // The type `node` at `input`'s position. A malformation is `input`'s code; a non-canonical encoding
+  // (a nullable type around a nullable one) is the canonical code that goes with it.
+  decode(input: In) -> Result[TernType, TernError] = decodeAt(input, 0)
+
+  private decodeAt(input: In, depth: int) -> Result[TernType, TernError]
+    if depth > 256 then return input.fail("a type nested over 256 deep")
+    val kind = input.count()?
+    val p = In(input.bin()?, input.code)
+    val t: TernType = kind match
+      16 -> RecordType(fieldsOf(p, depth)?)
+      17 -> UnionType(fieldsOf(p, depth)?)
+      18 -> BagType(decodeAt(p, depth + 1)?)
+      19 -> ListType(decodeAt(p, depth + 1)?)
+      20 ->
+        val inner = decodeAt(p, depth + 1)?
+        if inner.isNullable then return Err(Protocol(canonical(input.code), "a nullable type around a nullable type"))
+        NullableType(inner)
+      75 -> ArrayType(decodeAt(p, depth + 1)?, p.uvar()?)
+      76 -> RangeType(decodeAt(p, depth + 1)?)
+      77 -> MultirangeType(decodeAt(p, depth + 1)?)
+      32 | 33 | 34 -> NamedType(kind, p.str()?, p.str()?)
+      k if scalarArgs(k) >= 0 ->
+        val args = Buffer[long]()
+        var i = 0
+        while i < scalarArgs(k)
+          args.addOne(p.uvar()?)
+          i += 1
+        Scalar(k, args.toVector)
+      k -> UnknownType(k, p.bytes(p.remaining)?.toVector)
+    p.end()?
+    Ok(t)
+
+  private fieldsOf(p: In, depth: int) -> Result[Vector[(string, TernType)], TernError]
+    val n = p.count()?
+    val out = Buffer[(string, TernType)]()
+    var i = 0
+    while i < n
+      val name = p.str()?
+      out.addOne((name, decodeAt(p, depth + 1)?))
+      i += 1
+    Ok(out.toVector)
+
+private canonical(code: string) -> string = if code == "Q1001" then "Q1003" else code

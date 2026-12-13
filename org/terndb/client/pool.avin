@@ -1,0 +1,74 @@
+module org.terndb.client
+
+import avin.threads.{AcquireTimedOut, CreateFailed, Lease, Pool, PoolError, QueueFull}
+import avin.time.Duration
+
+// Connections shared by every handler of a server: `use(f)` lends one to `f` and takes it back when
+// `f` returns, however it returns. A connection is made when one is asked for and none is idle, up
+// to `maxSize`; one handed back broken is let go. Every wait parks only the calling lightweight
+// thread, so many handlers may share a pool of a few connections.
+//
+//     val db = TernPool.open(TernConfig(socket = Some("/run/terndb.sock"), password = Some(pw)))
+//     val rows = db.use(c -> c.sql("select name from users"))?
+class TernPool(private val pool: Pool[Connection, TernError]): Sendable
+  // Runs `f` with a connection lent to it and answers what `f` answers.
+  use[R: Sendable](@isolating f: (Connection) -> Result[R, TernError]) -> Result[R, TernError] =
+    flattened(pool.lease(l -> lent(l, f)))
+
+  // `use(f)`, waiting for a connection for at most `timeout`.
+  use[R: Sendable](timeout: Duration, @isolating f: (Connection) -> Result[R, TernError]) -> Result[R, TernError] =
+    flattened(pool.lease(timeout, l -> lent(l, f)))
+
+  // Runs `f` in a transaction on a pooled connection.
+  transaction[R: Sendable](@isolating f: (Transaction) -> Result[R, TernError]) -> Result[R, TernError] =
+    use(c -> c.transaction(f))
+
+  // Runs the SQL text `text` on a pooled connection.
+  sql(text: string, params: TernValue*) -> Result[QueryResult, TernError] =
+    use(c -> c.sql(text, params*))
+
+  // Runs the tree envelope `envelope` on a pooled connection.
+  execute(envelope: Vector[byte], params: TernValue*) -> Result[QueryResult, TernError] =
+    use(c -> c.execute(envelope, params*))
+
+  // A readiness check: a pooled connection answers a `Ping`.
+  ping() -> Result[unit, TernError] = use(c -> c.ping())
+
+  // Closes the pool: callers waiting fail with `PoolClosed`, idle connections close now, and the
+  // call waits for the lent ones, and so for the queries in flight on them, to come back.
+  close() = pool.close()
+
+object TernPool
+  // A pool of connections made with `config`; nothing connects until one is first asked for.
+  open(
+      config: TernConfig,
+      maxSize: int = 10,
+      minIdle: int = 0,
+      acquireTimeout: Option[Duration] = None,
+      maxWaiting: Option[int] = None
+  ) -> TernPool = TernPool(
+    Pool[Connection, TernError](
+      () -> connect(config),
+      maxSize,
+      minIdle,
+      validate = Some(c -> !c.isBroken && !c.isClosed),
+      destroy = Some(c -> discard(c)),
+      acquireTimeout = acquireTimeout,
+      maxWaiting = maxWaiting
+    )
+  )
+
+private discard(c: Connection)
+  _ = c.close()
+
+private lent[R](l: Lease[Connection], @isolating f: (Connection) -> Result[R, TernError]) -> Result[R, TernError]
+  defer
+    if l.resource.isBroken || l.resource.isClosed then l.markBroken()
+  f(l.resource)
+
+private flattened[R](r: Result[Result[R, TernError], PoolError[TernError]]) -> Result[R, TernError] = r match
+  Ok(inner) -> inner
+  Err(AcquireTimedOut) -> Err(PoolTimedOut)
+  Err(QueueFull) -> Err(PoolBusy)
+  Err(CreateFailed(e)) -> Err(e)
+  Err(_) -> Err(PoolClosed)
