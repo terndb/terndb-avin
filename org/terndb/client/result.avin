@@ -129,7 +129,7 @@ decodeBatch(root: ColumnNode, payload: Array[byte]) -> Result[DecodedBatch, Tern
   r.end()?
   if lengths(0) < 1 then return r.fail("a batch of no rows")
   val walk = Walk(lengths.toVector, nulls.toVector, chunks.toVector)
-  val bound = walk.bind(root, lengths(0))?
+  val bound = walk.bind(root, lengths(0), Array.fill[bool](lengths(0), false))?
   val rows = Buffer[TernValue]()
   i = 0
   while i < bound.n
@@ -154,7 +154,9 @@ private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks:
     buffer += 1
     chunks(buffer - 1)
 
-  bind(c: ColumnNode, n: int) -> Result[Bound, TernError]
+  // Binds `c`'s `n` slots, of which those with `under(i)` set lie under a null ancestor slot and so
+  // must hold their placeholders (§6.5).
+  bind(c: ColumnNode, n: int, under: Array[bool]) -> Result[Bound, TernError]
     val b = Bound(c, n)
     if lengths(node) != n then return fail(s"length ${lengths(node)}, its parent implies $n")
     val nullCount = nulls(node)
@@ -174,23 +176,33 @@ private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks:
         if zeros != nullCount then return fail(s"$zeros null slots, null_count says $nullCount")
         b.validity = Some(v)
     elif nullCount != 0 then return fail("a null in a non-nullable column")
+    // The slots that hold placeholders: the null ones and the ones under a null. A nullable node's
+    // slot under a null is itself null (§6.5 rule 1).
+    val gone = Array.fill[bool](n, false)
+    var s = 0
+    while s < n
+      if under(s) && c.nullable && b.valid(s) then return fail(s"slot $s lies under a null and is not null")
+      gone(s) = under(s) || !b.valid(s)
+      s += 1
     node += 1
     c.layout match
       Fixed(w) ->
         b.values = next()
         if b.values.length != n * w then return fail(s"a values buffer of ${b.values.length} octets, $n slots of $w")
+        val isBool = c.ty == Scalar(KindBool, [])
         var i = 0
         while i < n
-          if !b.valid(i)
+          if gone(i)
             var k = 0
             while k < w
-              if int(b.values(i * w + k)) != 0 then return fail(s"slot $i is null and not all zero")
+              if int(b.values(i * w + k)) != 0 then return fail(s"slot $i holds a placeholder and is not all zero")
               k += 1
+          elif isBool && int(b.values(i)) > 1 then return fail(s"slot $i's bool is ${int(b.values(i))}")
           i += 1
       Varbin ->
         b.offsets = offsetsOf(next(), n + 1)?
         b.data = next()
-        checkOffsets(b, n)?
+        checkOffsets(b, n, gone)?
         if b.data.length != b.offsets(n) then return fail(s"a data buffer of ${b.data.length} octets, the offsets end at ${b.offsets(n)}")
         if isUtf8Kind(c.ty)
           var i = 0
@@ -199,11 +211,11 @@ private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks:
             i += 1
       RelationCol ->
         b.offsets = offsetsOf(next(), n + 1)?
-        checkOffsets(b, n)?
-        b.children = [bind(c.children(0), b.offsets(n))?]
+        checkOffsets(b, n, gone)?
+        b.children = [bind(c.children(0), b.offsets(n), Array.fill[bool](b.offsets(n), false))?]
       RecordCol ->
         val kids = Buffer[Bound]()
-        for child in c.children do kids.addOne(bind(child, n)?)
+        for child in c.children do kids.addOne(bind(child, n, gone)?)
         b.children = kids.toVector
       UnionCol ->
         val k = c.children.length
@@ -219,16 +231,23 @@ private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks:
           if disc >= k then return fail(s"slot $i's discriminant $disc, the union has $k variants")
           b.discriminants(i) = disc
           if b.valid(i)
+            // A slot under a null takes variant 0, whose slot holds the placeholder (§6.5 rule 6).
+            if gone(i) && disc != 0 then return fail(s"slot $i lies under a null and its discriminant is not 0")
             if b.offsets(i) != counts(disc) then return fail(s"slot $i's offset ${b.offsets(i)} is not canonical")
             counts(disc) = counts(disc) + 1
           else
             if disc != 0 then return fail(s"null slot $i's discriminant is not 0")
             if b.offsets(i) != counts(0) then return fail(s"slot $i's offset ${b.offsets(i)} is not canonical")
           i += 1
+        val placeholders = Array.fill[bool](counts(0), false)
+        i = 0
+        while i < n
+          if b.valid(i) && gone(i) then placeholders(b.offsets(i)) = true
+          i += 1
         val kids = Buffer[Bound]()
         var j = 0
         while j < k
-          kids.addOne(bind(c.children(j), counts(j))?)
+          kids.addOne(bind(c.children(j), counts(j), if j == 0 then placeholders else Array.fill[bool](counts(j), false))?)
           j += 1
         b.children = kids.toVector
     Ok(b)
@@ -245,13 +264,14 @@ private class Walk(val lengths: Vector[int], val nulls: Vector[int], val chunks:
       i += 1
     Ok(out)
 
-  // Offsets that start at 0 and never decrease, with every null slot empty.
-  private checkOffsets(b: Bound, n: int) -> Result[unit, TernError]
+  // Offsets that start at 0 and never decrease, with every slot in `gone` (null, or under a null)
+  // empty.
+  private checkOffsets(b: Bound, n: int, gone: Array[bool]) -> Result[unit, TernError]
     if b.offsets(0) != 0 then return fail("offsets that do not start at 0")
     var i = 0
     while i < n
       if b.offsets(i + 1) < b.offsets(i) then return fail(s"offsets that decrease at slot $i")
-      if !b.valid(i) && b.offsets(i + 1) != b.offsets(i) then return fail(s"null slot $i is not empty")
+      if gone(i) && b.offsets(i + 1) != b.offsets(i) then return fail(s"slot $i holds a placeholder and is not empty")
       i += 1
     Ok(())
 

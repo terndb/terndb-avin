@@ -1,0 +1,290 @@
+module tests
+
+// Parameter blocks (§4.2, [QT] §12.6): `encodeParams` for every type, at its range limits, and
+// every value refused with `C0005`.
+
+import avin.encoding.toHex
+import org.terndb.client.{
+  TernType,
+  TernValue,
+  TernError,
+  Scalar,
+  RecordType,
+  UnionType,
+  BagType,
+  ListType,
+  ArrayType,
+  RangeType,
+  MultirangeType,
+  NullableType,
+  NamedType,
+  Null,
+  Bool,
+  Int,
+  BigInteger,
+  Float,
+  Decimal,
+  Text,
+  Bytes,
+  DateValue,
+  TimeValue,
+  Timestamp,
+  Timestamptz,
+  TimeTz,
+  Interval,
+  IntervalYm,
+  IntervalDt,
+  Uuid,
+  Money,
+  Inet,
+  MacAddress,
+  Bits,
+  DecFloat,
+  Record,
+  Variant,
+  Relation,
+  Range,
+  encodeParams,
+  inferredTypes
+}
+
+private s(kind: int, args: Vector[long] = []) -> TernType = Scalar(kind, args)
+
+// The hex of one value's encoding as `t`, after the block's head (tuple count 1, then 0).
+private one(t: TernType, v: TernValue) -> string = encodeParams([t], [[v]]) match
+  Ok(b) ->
+    val h = toHex(b)
+    assertEq(h.slice(0, 4), "0100", "the block's head")
+    h.slice(4, h.byteLength)
+  Err(e) -> fail(s"refused: $e")
+
+private refused(t: TernType, v: TernValue) -> string = codeOf(encodeParams([t], [[v]]))
+
+private bytesOf(hex: string) -> Vector[byte] = unhex(hex).toVector
+
+@test("a block with no parameters is one empty tuple")
+noParams()
+  assertEq(encodeParams([], []).map(b -> toHex(b)).getOrElse("?"), "0100")
+
+@test("a block of three tuples is row-major")
+threeTuples()
+  val b = encodeParams([s(2), s(0)], [[Int(1), Bool(true)], [Int(2), Bool(false)], [Int(-1), Bool(true)]])
+  assertEq(b.map(x -> toHex(x)).getOrElse("?"), "0300" + "0100000001" + "0200000000" + "ffffffff01")
+
+@test("a tuple of the wrong arity is C0005")
+wrongArity()
+  assertEq(codeOf(encodeParams([s(2)], [[Int(1), Int(2)]])), "C0005")
+  assertEq(codeOf(encodeParams([s(2)], [[]])), "C0005")
+
+@test("bool")
+boolParam()
+  assertEq(one(s(0), Bool(false)), "00")
+  assertEq(one(s(0), Bool(true)), "01")
+
+@test("signed integers at both ends of their range, one past each refused")
+signedInts()
+  assertEq(one(s(21), Int(-128)), "80")
+  assertEq(one(s(21), Int(127)), "7f")
+  assertEq(refused(s(21), Int(128)), "C0005")
+  assertEq(refused(s(21), Int(-129)), "C0005")
+  assertEq(one(s(1), Int(-32768)), "0080")
+  assertEq(one(s(1), Int(32767)), "ff7f")
+  assertEq(refused(s(1), Int(32768)), "C0005")
+  assertEq(refused(s(1), Int(-32769)), "C0005")
+  assertEq(one(s(2), Int(long(int.MinValue))), "00000080")
+  assertEq(one(s(2), Int(long(int.MaxValue))), "ffffff7f")
+  assertEq(refused(s(2), Int(long(int.MaxValue) + 1)), "C0005")
+  assertEq(refused(s(2), Int(long(int.MinValue) - 1)), "C0005")
+  assertEq(one(s(3), Int(long.MinValue)), "0000000000000080")
+  assertEq(one(s(3), Int(long.MaxValue)), "ffffffffffffff7f")
+
+@test("unsigned integers at both ends of their range, one past each refused")
+unsignedInts()
+  assertEq(one(s(22), Int(255)), "ff")
+  assertEq(refused(s(22), Int(256)), "C0005")
+  assertEq(refused(s(22), Int(-1)), "C0005")
+  assertEq(one(s(23), Int(65535)), "ffff")
+  assertEq(refused(s(23), Int(65536)), "C0005")
+  assertEq(one(s(24), Int(4294967295)), "ffffffff")
+  assertEq(refused(s(24), Int(4294967296)), "C0005")
+  assertEq(one(s(25), Int(0)), "0000000000000000")
+  assertEq(one(s(25), Int(long.MaxValue)), "ffffffffffffff7f")
+  assertEq(refused(s(25), Int(-1)), "C0005")
+
+@test("uint64 past 2^63 - 1 goes as a BigInteger, up to 2^64 - 1")
+uint64Big()
+  val two64 = BigInt(4294967296) * BigInt(4294967296)
+  assertEq(one(s(25), BigInteger(two64 - BigInt(1))), "ffffffffffffffff")
+  assertEq(one(s(25), BigInteger(BigInt(long.MaxValue) + BigInt(1))), "0000000000000080")
+  assertEq(refused(s(25), BigInteger(two64)), "C0005")
+  assertEq(refused(s(25), BigInteger(BigInt(-1))), "C0005")
+
+@test("int128 at its minimum and maximum, from an Int and from a BigInteger; one past is refused")
+int128Param()
+  val two64 = BigInt(4294967296) * BigInt(4294967296)
+  val max = two64 * two64 / BigInt(2) - BigInt(1)
+  assertEq(one(s(4), BigInteger(max)), "ffffffffffffffffffffffffffffff7f")
+  assertEq(one(s(4), BigInteger(-max - BigInt(1))), "00000000000000000000000000000080")
+  assertEq(one(s(4), Int(-1)), "ffffffffffffffffffffffffffffffff")
+  assertEq(one(s(4), Int(1)), "01000000000000000000000000000000")
+  assertEq(refused(s(4), BigInteger(max + BigInt(1))), "C0005")
+  assertEq(refused(s(4), BigInteger(-max - BigInt(2))), "C0005")
+
+@test("floats: IEEE bits, little-endian, -0.0 kept")
+floats()
+  assertEq(one(s(5), Float(1.0)), "0000803f")
+  assertEq(one(s(6), Float(1.0)), "000000000000f03f")
+  assertEq(one(s(6), Float(-0.0)), "0000000000000080")
+
+@test("decimal(p <= 38): the unscaled int128, rounded to the scale; an Int is scaled up")
+decimalNarrow()
+  assertEq(one(s(7, [10, 2]), Decimal(BigDecimal(BigInt(-15), 1))), "6aff" + "ffffffffffffffffffffffffffff")
+  assertEq(one(s(7, [10, 2]), Int(3)), "2c010000000000000000000000000000")
+  assertEq(one(s(7, [10, 0]), Decimal(BigDecimal(BigInt(0), 0))), "00000000000000000000000000000000")
+
+@test("decimal(p > 38) and numeric go as their text")
+decimalWideParam()
+  assertEq(one(s(7, [39, 0]), Decimal(BigDecimal(BigInt(-12), 0))), "032d3132")
+  assertEq(one(s(27), Decimal(BigDecimal(BigInt(15), 1))), "03312e35")
+  assertEq(one(s(27), Int(7)), "0137")
+  assertEq(one(s(27), Text("NaN")), "034e614e")
+
+@test("text and its kin: length then UTF-8, empty included")
+texts()
+  for k in [8, 26, 28, 29]
+    assertEq(one(s(k), Text("é")), "02c3a9", s"kind $k")
+  assertEq(one(s(64, [10]), Text("")), "00")
+  assertEq(one(s(65, [3]), Text("ab ")), "03616220")
+
+@test("bytes and its kin: length then the octets, empty included")
+bytesParam()
+  assertEq(one(s(9), Bytes(bytesOf("00ff"))), "0200ff")
+  assertEq(one(s(66, [4]), Bytes(NoBytes)), "00")
+  assertEq(one(s(67, [2]), Bytes(bytesOf("0102"))), "020102")
+
+@test("date and the time kinds, the infinities kept as their extreme values")
+dateTimes()
+  assertEq(one(s(10), DateValue(int.MinValue)), "00000080")
+  assertEq(one(s(10), DateValue(int.MaxValue)), "ffffff7f")
+  assertEq(one(s(10), DateValue(-1)), "ffffffff")
+  assertEq(one(s(11), TimeValue(1)), "0100000000000000")
+  assertEq(one(s(69, [3]), TimeValue(2)), "0200000000000000")
+  assertEq(one(s(12), Timestamp(long.MaxValue)), "ffffffffffffff7f")
+  assertEq(one(s(70, [0]), Timestamp(long.MinValue)), "0000000000000080")
+  assertEq(one(s(13), Timestamptz(-1)), "ffffffffffffffff")
+  assertEq(one(s(71, [6]), Timestamptz(0)), "0000000000000000")
+
+@test("timetz: micros then the offset, a negative offset included")
+timetzParam()
+  assertEq(one(s(72, [6]), TimeTz(1, -3600)), "0100000000000000" + "f0f1ffff")
+
+@test("interval, with negative fields; interval_ym; interval_dt")
+intervals()
+  assertEq(one(s(14), Interval(-1, -2, -3)), "ffffffff" + "feffffff" + "fdffffffffffffff")
+  assertEq(one(s(73, [0, 1]), IntervalYm(-13)), "f3ffffff")
+  assertEq(one(s(74, [0, 3, 6]), IntervalDt(5)), "0500000000000000")
+
+@test("uuid is 16 octets; other lengths are refused")
+uuidParam()
+  assertEq(one(s(15), Uuid(bytesOf("00112233445566778899aabbccddeeff"))), "00112233445566778899aabbccddeeff")
+  assertEq(refused(s(15), Uuid(bytesOf("0011"))), "C0005")
+
+@test("money")
+moneyParam()
+  assertEq(one(s(30), Money(-150)), "6affffffffffffff")
+
+@test("inet and cidr: 18 octets, an IPv4 address in the first 4; bad families, lengths and prefixes refused")
+inetParam()
+  assertEq(one(s(31), Inet(4, 24, bytesOf("c0a80001"))), "0418c0a80001" + "000000000000000000000000")
+  assertEq(one(s(78), Inet(6, 128, bytesOf("20010db8000000000000000000000001"))), "068020010db8000000000000000000000001")
+  assertEq(refused(s(31), Inet(5, 0, bytesOf("00000000"))), "C0005")
+  assertEq(refused(s(31), Inet(4, 0, bytesOf("000000"))), "C0005")
+  assertEq(refused(s(31), Inet(4, 33, bytesOf("00000000"))), "C0005")
+  assertEq(refused(s(31), Inet(6, 129, bytesOf("20010db8000000000000000000000001"))), "C0005")
+
+@test("macaddr is 6 octets and macaddr8 8; other lengths are refused")
+macParam()
+  assertEq(one(s(79), MacAddress(bytesOf("0a0b0c0d0e0f"))), "0a0b0c0d0e0f")
+  assertEq(one(s(80), MacAddress(bytesOf("0a0b0c0d0e0f1011"))), "0a0b0c0d0e0f1011")
+  assertEq(refused(s(79), MacAddress(bytesOf("0a0b0c0d0e0f1011"))), "C0005")
+  assertEq(refused(s(80), MacAddress(bytesOf("0a0b0c0d0e0f"))), "C0005")
+
+@test("bit and varbit: the count, then the bits; zero bits; padding bits must be zero")
+bitsParam()
+  assertEq(one(s(81, [3]), Bits(3, bytesOf("a0"))), "03000000a0")
+  assertEq(one(s(82, [16]), Bits(0, NoBytes)), "00000000")
+  assertEq(one(s(82, [16]), Bits(8, bytesOf("ff"))), "08000000ff")
+  assertEq(refused(s(81, [3]), Bits(3, bytesOf("a1"))), "C0005")
+  assertEq(refused(s(81, [3]), Bits(3, bytesOf("a000"))), "C0005")
+
+@test("decfloat(16) is 8 octets and decfloat(34) 16; other lengths are refused")
+decfloatParam()
+  assertEq(one(s(68, [16]), DecFloat(bytesOf("0100000000000000"))), "0100000000000000")
+  assertEq(one(s(68, [34]), DecFloat(bytesOf("01000000000000000000000000000000"))), "01000000000000000000000000000000")
+  assertEq(refused(s(68, [16]), DecFloat(bytesOf("01000000000000000000000000000000"))), "C0005")
+
+@test("a nullable parameter: 00 for null, 01 then the value")
+nullable()
+  assertEq(one(NullableType(s(3)), Null), "00")
+  assertEq(one(NullableType(s(3)), Int(1)), "010100000000000000")
+
+@test("a null for a parameter that is not nullable is C0005")
+nullNotNullable()
+  assertEq(refused(s(3), Null), "C0005")
+
+@test("a value of the wrong variant for its type is C0005")
+wrongVariant()
+  assertEq(refused(s(3), Text("1")), "C0005")
+  assertEq(refused(s(8), Int(1)), "C0005")
+  assertEq(refused(s(0), Int(1)), "C0005")
+  assertEq(refused(NamedType(1, "public", "t"), Int(1)), "C0005")
+
+@test("a record: each field in order; the wrong field count is refused")
+recordParam()
+  val t = RecordType([("a", s(21)), ("b", s(8))])
+  assertEq(one(t, Record([("a", Int(1)), ("b", Text("x"))])), "010178")
+  assertEq(refused(t, Record([("a", Int(1))])), "C0005")
+
+@test("a union: the discriminant, then the payload record; an ordinal past the variants is refused")
+unionParam()
+  val t = UnionType([("a", RecordType([])), ("b", RecordType([("x", s(21))]))])
+  assertEq(one(t, Variant("a", 0, Record([]))), "00")
+  assertEq(one(t, Variant("b", 1, Record([("x", Int(-1))]))), "01ff")
+  assertEq(refused(t, Variant("c", 2, Record([]))), "C0005")
+
+@test("bag, list and array: the count, then each element; empty; nullable elements carry tags")
+relations()
+  assertEq(one(BagType(s(21)), Relation([Int(1), Int(2)])), "020102")
+  assertEq(one(ListType(s(21)), Relation([])), "00")
+  assertEq(one(ArrayType(NullableType(s(21)), 4), Relation([Int(1), Null])), "02010100")
+  assertEq(refused(ListType(s(21)), Relation([Int(1), Int(300)])), "C0005")
+
+@test("a range: the flags, then each finite bound")
+rangeParam()
+  val t = RangeType(s(2))
+  assertEq(one(t, Range(0x02, Int(1), Int(5))), "02" + "01000000" + "05000000")
+  assertEq(one(t, Range(0x0c, Null, Int(3))), "0c" + "03000000")
+  assertEq(one(t, Range(0x12, Int(3), Null)), "12" + "03000000")
+  assertEq(one(t, Range(0x18, Null, Null)), "18")
+  assertEq(one(t, Range(0x01, Null, Null)), "01")
+
+@test("a range whose bounds disagree with its flags is refused, as are flags past bit 4")
+rangeRefused()
+  val t = RangeType(s(2))
+  assertEq(refused(t, Range(0x02, Null, Int(5))), "C0005")
+  assertEq(refused(t, Range(0x08, Int(1), Int(5))), "C0005")
+  assertEq(refused(t, Range(0x01, Int(1), Null)), "C0005")
+  assertEq(refused(t, Range(0x20, Int(1), Int(5))), "C0005")
+
+@test("a multirange: the count, then each range; a non-range element is refused")
+multirangeParam()
+  val t = MultirangeType(s(2))
+  assertEq(one(t, Relation([])), "00")
+  assertEq(one(t, Relation([Range(0x06, Int(1), Int(2)), Range(0x10, Int(4), Null)])), "02" + "060100000002000000" + "1004000000")
+  assertEq(refused(t, Relation([Int(1)])), "C0005")
+
+@test("SQL parameter types are inferred from the values; a null alone is a nullable text")
+inferred()
+  val ts = inferredTypes([Null, Bool(true), Int(1), Text("x"), Bytes(NoBytes)]).getOrElse(fail("refused"))
+  assertEq(ts, [NullableType(s(8)), s(0), s(3), s(8), s(9)])
+  assertEq(codeOf(inferredTypes([Record([])])), "C0005")

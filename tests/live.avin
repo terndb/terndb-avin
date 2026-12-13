@@ -112,7 +112,7 @@ savepoints() -> Result[unit, TernError]
     Ok(_) -> fail("an unknown savepoint was accepted")
   c.close()
 
-// TODO: un-ignore when `terndb serve` closes idle connections on SIGTERM (or the test kills with SIGKILL)
+// TODO: un-ignore when terndb serve sends Goodbye on SIGTERM (wire-protocol.md §5 rule 5)
 @test("a server that goes away mid-session fails the next request without hanging", ignore: "after SIGTERM terndb serve still answers Ping on an open connection 500 ms later")
 serverGone() -> Result[unit, TernError]
   if !live() then return Ok(())

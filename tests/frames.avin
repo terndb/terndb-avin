@@ -1,0 +1,175 @@
+module tests
+
+// Frames and reassembly (§1.3, §1.4): a message whose octets arrive split at every offset, the
+// maximum frame size and one octet over it, the message limit, and a connection that ends mid-way.
+
+import org.terndb.client.{Decoder, Envelope, Frame, TernError, framesOf, TypeBatch, TypePong, TypeComplete}
+
+// A payload of `n` octets, each its index's low byte.
+private payloadOf(n: int) -> Array[byte] = Array.tabulate[byte](n, i -> byte(i & 0xff))
+
+// The wire octets of `payload` as a message of `kind` on `stream`, in frames of at most `maxFrame`.
+private wire(kind: int, stream: long, payload: Array[byte], maxFrame: long) -> Array[byte]
+  val out = Buffer[byte]()
+  for f in framesOf(kind, stream, payload, maxFrame) do out.addAll(f.encode().toVector)
+  out.toArray()
+
+private slice(a: Array[byte], from: int, until: int) -> Array[byte] = Array.tabulate[byte](until - from, i -> a(from + i))
+
+// Every message `d` yields now.
+private drain(d: Decoder) -> Result[Vector[Envelope], TernError]
+  val out = Buffer[Envelope]()
+  while true
+    d.next()? match
+      Some(e) -> out.addOne(e)
+      None -> return Ok(out.toVector)
+  Ok(out.toVector)
+
+@test("a fragmented message split into two pieces at every offset reassembles once, whole")
+splitEveryOffset()
+  val payload = payloadOf(40)
+  val octets = wire(TypeBatch, 7, payload, 16)
+  assertEq(octets.length, 3 * 16 + 40)
+  var cut = 0
+  while cut <= octets.length
+    val d = Decoder()
+    d.feed(slice(octets, 0, cut))
+    val first = drain(d).getOrElse(fail(s"cut $cut: refused"))
+    d.feed(slice(octets, cut, octets.length))
+    val second = drain(d).getOrElse(fail(s"cut $cut: refused"))
+    val all = first ++ second
+    assertEq(all.length, 1, s"cut $cut")
+    assertEq(all(0).kind, TypeBatch)
+    assertEq(all(0).stream, long(7))
+    assertEq(all(0).payload.toVector, payload.toVector, s"cut $cut")
+    assert(!d.midFrame && !d.midMessage, s"cut $cut: octets left over")
+    if cut < octets.length then assertEq(first.length, 0, s"cut $cut: a message before its last octet")
+    cut += 1
+
+@test("a message fed one octet at a time appears exactly when its last octet arrives")
+oneOctetAtATime()
+  val payload = payloadOf(33)
+  val octets = wire(TypeBatch, 3, payload, 8)
+  val d = Decoder()
+  var i = 0
+  while i < octets.length
+    d.feed(slice(octets, i, i + 1))
+    val got = drain(d).getOrElse(fail(s"octet $i: refused"))
+    if i < octets.length - 1
+      assertEq(got.length, 0, s"octet $i")
+      assert(d.midFrame || d.midMessage, s"octet $i: nothing pending")
+    else
+      assertEq(got.length, 1)
+      assertEq(got(0).payload.toVector, payload.toVector)
+    i += 1
+
+@test("two messages in one piece both come out, in order")
+twoInOnePiece()
+  val octets = wire(TypePong, 0, payloadOf(0), 16).toVector ++ wire(TypeComplete, 5, payloadOf(3), 16).toVector
+  val d = Decoder()
+  d.feed(octets.toArray())
+  val got = drain(d).getOrElse(fail("refused"))
+  assertEq(got.length, 2)
+  assertEq(got(0).kind, TypePong)
+  assertEq(got(1).kind, TypeComplete)
+  assertEq(got(1).payload.length, 3)
+
+@test("an empty payload is one frame and one message")
+emptyPayload()
+  val frames = framesOf(TypePong, 0, payloadOf(0), 16)
+  assertEq(frames.length, 1)
+  assert(!frames(0).more)
+  val d = Decoder()
+  d.feed(wire(TypePong, 0, payloadOf(0), 16))
+  assertEq(drain(d).getOrElse(fail("refused")).length, 1)
+
+@test("a payload of exactly the frame size is one frame; one octet more is two")
+framesOfBoundary()
+  assertEq(framesOf(TypeBatch, 1, payloadOf(16), 16).length, 1)
+  val two = framesOf(TypeBatch, 1, payloadOf(17), 16)
+  assertEq(two.length, 2)
+  assert(two(0).more && !two(1).more)
+  assertEq(two(1).payload.length, 1)
+
+@test("a frame of exactly max_frame_size is taken")
+maxFrameTaken()
+  val d = Decoder()
+  d.maxFrame = 64
+  d.feed(Frame(TypeBatch, false, 1, payloadOf(64).toVector).encode())
+  val got = drain(d).getOrElse(fail("refused"))
+  assertEq(got.length, 1)
+  assertEq(got(0).payload.length, 64)
+
+@test("a frame one octet over max_frame_size is W1003, seen from its header alone")
+maxFrameOver()
+  val d = Decoder()
+  d.maxFrame = 64
+  d.feed(slice(Frame(TypeBatch, false, 1, payloadOf(65).toVector).encode(), 0, 16))
+  assertEq(codeOf(drain(d)), "W1003")
+
+@test("the default max_frame_size is 65,536: a frame of that size is taken, one more is W1003")
+defaultMaxFrame()
+  val d = Decoder()
+  d.feed(Frame(TypeBatch, false, 1, payloadOf(65536).toVector).encode())
+  assertEq(drain(d).getOrElse(fail("refused")).length, 1)
+  val e = Decoder()
+  e.feed(slice(Frame(TypeBatch, false, 1, payloadOf(65537).toVector).encode(), 0, 16))
+  assertEq(codeOf(drain(e)), "W1003")
+
+@test("a reassembled message of exactly max_message_size is taken; one octet more is W1003")
+maxMessage()
+  val d = Decoder()
+  d.maxMessage = 40
+  d.feed(wire(TypeBatch, 1, payloadOf(40), 16))
+  assertEq(drain(d).getOrElse(fail("refused")).length, 1)
+  val e = Decoder()
+  e.maxMessage = 40
+  e.feed(wire(TypeBatch, 1, payloadOf(41), 16))
+  assertEq(codeOf(drain(e)), "W1003")
+
+@test("frames of messages on two streams may interleave")
+interleavedStreams()
+  val a = framesOf(TypeBatch, 1, payloadOf(20), 8)
+  val b = framesOf(TypeBatch, 2, payloadOf(12), 8)
+  val d = Decoder()
+  d.feed(a(0).encode())
+  d.feed(b(0).encode())
+  d.feed(a(1).encode())
+  d.feed(b(1).encode())
+  val first = drain(d).getOrElse(fail("refused"))
+  assertEq(first.length, 1)
+  assertEq(first(0).stream, long(2))
+  d.feed(a(2).encode())
+  val second = drain(d).getOrElse(fail("refused"))
+  assertEq(second.length, 1)
+  assertEq(second(0).stream, long(1))
+  assertEq(second(0).payload.toVector, payloadOf(20).toVector)
+
+@test("an empty frame with MORE set is W1007")
+emptyMore()
+  val d = Decoder()
+  d.feed(Frame(TypeBatch, true, 1, Vector.empty[byte]()).encode())
+  assertEq(codeOf(drain(d)), "W1007")
+
+@test("a connection that ends inside a header or a payload is W1001, between frames of a message W1007")
+endedNow()
+  val octets = wire(TypeBatch, 1, payloadOf(20), 8)
+  for cut in [1, 15, 16, 17, 23]
+    val d = Decoder()
+    d.feed(slice(octets, 0, cut))
+    assertEq(codeOf(drain(d)), "ok")
+    assertEq(d.endedNow().map(e -> e.code), Some("W1001"), s"cut $cut")
+  val d = Decoder()
+  d.feed(slice(octets, 0, 24))
+  assertEq(codeOf(drain(d)), "ok")
+  assertEq(d.endedNow().map(e -> e.code), Some("W1007"))
+  val clean = Decoder()
+  clean.feed(octets)
+  assertEq(drain(clean).getOrElse(fail("refused")).length, 1)
+  assert(clean.endedNow().isEmpty)
+
+@test("a client-bound type sent to the server and a server-bound type sent to the client are W1001")
+wrongDirection()
+  val d = Decoder(false)
+  d.feed(Frame(TypePong, false, 0, Vector.empty[byte]()).encode())
+  assertEq(codeOf(drain(d)), "W1001")

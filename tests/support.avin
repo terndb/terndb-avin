@@ -3,6 +3,7 @@ module tests
 // A real server per test: `TERNDB_BIN` names the `terndb` executable and `TERNDB_TEST_DIR` a
 // directory for its socket. Without `TERNDB_BIN` the live tests pass without running.
 
+import avin.encoding.{fromHex, toHex}
 import avin.fs
 import avin.process
 import avin.process.{Child, Command}
@@ -75,6 +76,26 @@ int64Literal(n: long) -> Out = node(17, Scalar(KindInt64, []).encode(Out()).u64(
 textLiteral(s: string) -> Out = node(17, Scalar(8, []).encode(Out()).str(s))
 
 relationOf(rel: Out) -> Out = node(12, rel)
+
+// The octets put together in `o`, as lower-case hex.
+hexOf(o: Out) -> string = toHex(o.toArray().toVector)
+
+// Hex, whitespace ignored, as octets.
+unhex(text: string) -> Array[byte] =
+  fromHex(text.replace(" ", "").replace("\n", "")).getOrElse(fail(s"not hexadecimal: $text")).toArray()
+
+// `assertEq` as the prelude has it; declaring the three-argument one below hides the prelude's.
+assertEq[T: Eq & Debug](actual: T, expected: T)
+  if actual != expected then fail(s"assertion failed: expected ${debug(expected)}, found ${debug(actual)}")
+
+// `assertEq`, naming the case that failed.
+assertEq[T: Eq & Debug](actual: T, expected: T, where: string)
+  if actual != expected then fail(s"$where: expected ${debug(expected)}, found ${debug(actual)}")
+
+// The code of a failure, or "ok".
+codeOf[T](r: Result[T, TernError]) -> string = r match
+  Ok(_) -> "ok"
+  Err(e) -> e.code
 
 // A `Values` relation node.
 valuesRel(binder: string, columns: Vector[(string, TernType)], rows: Vector[Vector[Out]]) -> Out

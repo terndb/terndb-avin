@@ -81,6 +81,10 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
     (Scalar(23, _), Int(n)) -> fits(o, n, 0, 65535, 2)?
     (Scalar(24, _), Int(n)) -> fits(o, n, 0, 4294967295, 4)?
     (Scalar(25, _), Int(n)) -> if n < 0 then return Err("a negative uint64") else o.u64(n)
+    (Scalar(25, _), BigInteger(n)) ->
+      val two64 = BigInt(4294967296) * BigInt(4294967296)
+      if n < BigInt(0) || n >= two64 then return Err(s"$n is outside uint64")
+      o.u64(bitsOf(n, two64))
     (Scalar(4, _), Int(n)) -> o.u64(n).u64(if n < 0 then -1 else 0)
     (Scalar(4, _), BigInteger(n)) -> int128(o, n)?
     (Scalar(5, _), Float(x)) -> o.u32(long(x.toBits32) & 0xffffffff)
@@ -89,6 +93,8 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
       if args(0) > 38 then o.str(d.toString())
       else int128(o, d.round(int(args(1))).unscaled * pow10(int(args(1)) - d.round(int(args(1))).scale))?
     (Scalar(7, args), Int(n)) -> if args(0) > 38 then o.str(s"$n") else int128(o, BigInt(n) * pow10(int(args(1))))?
+    (Scalar(27, _), Decimal(d)) -> o.str(d.toString())
+    (Scalar(27, _), Int(n)) -> o.str(s"$n")
     (Scalar(k, _), Text(s)) if k == 8 || k == 26 || k == 28 || k == 29 || k == 64 || k == 65 || k == 27 -> o.str(s)
     (Scalar(k, _), Bytes(b)) if k == 9 || k == 66 || k == 67 -> o.binV(b)
     (Scalar(10, _), DateValue(d)) -> o.u32(long(d) & 0xffffffff)
@@ -98,6 +104,26 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
     (Scalar(14, _), Interval(m, d, us)) -> o.u32(long(m) & 0xffffffff).u32(long(d) & 0xffffffff).u64(us)
     (Scalar(15, _), Uuid(b)) -> if b.length != 16 then return Err("a uuid of other than 16 octets") else o.raw(b.toArray())
     (Scalar(30, _), Money(n)) -> o.u64(n)
+    (Scalar(72, _), TimeTz(us, offset)) -> o.u64(us).u32(long(offset) & 0xffffffff)
+    (Scalar(73, _), IntervalYm(m)) -> o.u32(long(m) & 0xffffffff)
+    (Scalar(74, _), IntervalDt(us)) -> o.u64(us)
+    (Scalar(68, args), DecFloat(b)) ->
+      val width = if args(0) == 16 then 8 else 16
+      if b.length != width then return Err(s"a decfloat(${args(0)}) of ${b.length} octets, not $width")
+      o.raw(b.toArray())
+    (Scalar(k, _), Inet(family, prefix, address)) if k == 31 || k == 78 -> inet(o, family, prefix, address)?
+    (Scalar(k, _), MacAddress(b)) if k == 79 || k == 80 ->
+      val width = if k == 79 then 6 else 8
+      if b.length != width then return Err(s"a MAC address of ${b.length} octets, not $width")
+      o.raw(b.toArray())
+    (Scalar(k, _), Bits(count, b)) if k == 81 || k == 82 -> bits(o, count, b)?
+    (RangeType(s), Range(flags, lower, upper)) -> range(o, s, flags, lower, upper)?
+    (MultirangeType(s), Relation(items)) ->
+      o.uvar(long(items.length))
+      for item in items
+        item match
+          Range(flags, lower, upper) -> range(o, s, flags, lower, upper)?
+          other -> return Err(s"$other is not a range")
     (RecordType(fields), Record(values)) ->
       if fields.length != values.length then return Err("a record of the wrong number of fields")
       var i = 0
@@ -117,6 +143,44 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
 private relation(o: Out, e: TernType, items: Vector[TernValue]) -> Result[unit, string]
   o.uvar(long(items.length))
   for item in items do encodeValue(o, e, item)?
+  Ok(())
+
+// 18 octets: the family, the prefix length, and 16 address octets (an IPv4 address in the first 4,
+// the rest zero).
+private inet(o: Out, family: int, prefix: int, address: Vector[byte]) -> Result[unit, string]
+  if family != 4 && family != 6 then return Err(s"an address family of $family")
+  val width = if family == 4 then 4 else 16
+  if address.length != width then return Err(s"an IPv$family address of ${address.length} octets")
+  if prefix < 0 || prefix > width * 8 then return Err(s"a prefix length of $prefix for IPv$family")
+  o.u8(family).u8(prefix).raw(address.toArray())
+  var i = width
+  while i < 16
+    o.u8(0)
+    i += 1
+  Ok(())
+
+// The bit count as a `uint32`, then the bits most significant first, the padding bits zero.
+private bits(o: Out, count: int, octets: Vector[byte]) -> Result[unit, string]
+  if count < 0 then return Err(s"a bit count of $count")
+  if octets.length != (count + 7) / 8 then return Err(s"$count bits in ${octets.length} octets")
+  if count % 8 != 0 && (int(octets(octets.length - 1)) & ((1 << (8 - count % 8)) - 1)) != 0 then return Err(
+    "padding bits that are not zero"
+  )
+  o.u32(long(count)).raw(octets.toArray())
+  Ok(())
+
+// A range: its flags octet (bit 0 empty, bits 1 and 2 the bounds inclusive, bits 3 and 4 the bounds
+// infinite), then each bound that is finite, a bound being present exactly where it is finite.
+private range(o: Out, subtype: TernType, flags: int, lower: TernValue, upper: TernValue) -> Result[unit, string]
+  if flags < 0 || flags > 0x1f then return Err(s"range flags $flags")
+  val empty = (flags & 1) != 0
+  val hasLower = !empty && (flags & 8) == 0
+  val hasUpper = !empty && (flags & 16) == 0
+  if hasLower == (lower == Null) then return Err("a lower bound that does not match the flags")
+  if hasUpper == (upper == Null) then return Err("an upper bound that does not match the flags")
+  o.u8(flags)
+  if hasLower then encodeValue(o, subtype.base, lower)?
+  if hasUpper then encodeValue(o, subtype.base, upper)?
   Ok(())
 
 private fits(o: Out, n: long, low: long, high: long, width: int) -> Result[unit, string]
