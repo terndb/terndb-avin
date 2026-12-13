@@ -6,7 +6,7 @@ import avin.threads.{sleep, spawn}
 import avin.time.millis
 import org.terndb.client
 import org.terndb.client.{
-  BagType, Bits, ExecOptions, Execute, FromRow, Int, KindInt64, NullableType, Null, RecordType,
+  BagType, Bits, Connection, ExecOptions, Execute, FromRow, Int, KindInt32, KindInt64, KindText, NullableType, Null, RecordType,
   Relation, Record, Scalar, TernConfig, TernError, TernPool, Text, TernValue
 }
 
@@ -147,25 +147,140 @@ pool() -> Result[unit, TernError]
   assert(db.ping() == Err(client.PoolClosed))
   Ok(())
 
-@test("SQL text runs with parameters", ignore: "the server has no ExecuteSql yet")
-// TODO: un-ignore when TernDB ExecuteSql lands
+@test("SQL text runs with parameters")
 sqlText() -> Result[unit, TernError]
   if !live() then return Ok(())
   val s = startServer("sql")
   defer s.stop()
   val c = s.connect()?
-  assert(c.sql("select $1 + 1 as n", 41)?.rows(0).get[long]("n")? == 42)
+  assert(c.session.map(x -> x.wireMinor) == Some(long(2)), s"${c.session}")
+  assert(c.sql("SELECT $1::int64 + 1 AS n", 41)?.rows(0).get[long]("n")? == 42)
   c.close()
 
-@test("prepared SQL runs twice and closes", ignore: "the server has no PrepareSql yet")
-// TODO: un-ignore when TernDB ExecuteSql lands
+@test("SQL text with no parameters runs without a describe")
+sqlNoParams() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("sql0")
+  defer s.stop()
+  val c = s.connect()?
+  assert(c.sql("SELECT 7::int64 AS n")?.rows(0).get[long]("n")? == 7)
+  c.close()
+
+@test("prepared SQL runs twice and closes")
 preparedSql() -> Result[unit, TernError]
   if !live() then return Ok(())
   val s = startServer("prep")
   defer s.stop()
   val c = s.connect()?
-  val p = c.prepareSql("select $1 as n")?
-  assert(c.executePrepared(p, 1)?.rows.length == 1)
-  assert(c.executePrepared(p, 2)?.rows.length == 1)
+  val p = c.prepareSql("SELECT $1::int64 AS n")?
+  assert(c.executePrepared(p, 1)?.rows(0).get[long]("n")? == 1)
+  assert(c.executePrepared(p, 2)?.rows(0).get[long]("n")? == 2)
   c.closePrepared(p)?
+  c.close()
+
+@test("parameter types come from Prepared.params: an int32 parameter refuses a value past int32")
+paramTypesFromPrepared() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("ptypes")
+  defer s.stop()
+  val c = s.connect()?
+  val p = c.prepareSql("SELECT $1::int32 AS n, $2::text AS t")?
+  assert(p.paramTypes.map(t -> t.base) == [Scalar(KindInt32, []), Scalar(KindText, [])], s"${p.paramTypes}")
+  assert(c.executePrepared(p, 7, "x")?.rows(0).get[long]("n")? == 7)
+  c.executePrepared(p, long(3000000000), "x") match
+    Err(e) -> assert(e.code == "C0005", s"$e")
+    Ok(r) -> fail(s"an int32 took 3000000000: $r")
+  assert(c.sql("SELECT $1::int32 AS n", long(3000000000)).isErr)
+  c.ping()?
+  c.close()
+
+@test("a Prepare of a tree envelope answers its parameter types too")
+treeParamsFromPrepared() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("tparams")
+  defer s.stop()
+  val c = s.connect()?
+  val p = c.prepare(valuesEnvelope([I64], [("x", I64)], [[param(0)]]))?
+  assert(p.paramTypes == [I64], s"${p.paramTypes}")
+  assert(c.executePrepared(p, 9)?.rows(0).get[long]("x")? == 9)
+  c.close()
+
+// The code a SQL text is refused with, the connection staying usable.
+private sqlRefusal(c: Connection, text: string) -> string
+  val code = c.sql(text) match
+    Err(e) -> e.code
+    Ok(r) -> s"accepted: $r"
+  assert(c.ping().isOk, s"$text: the connection survives")
+  code
+
+@test("SQL text with no statement is Q8015")
+sqlNoStatement() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("q8015")
+  defer s.stop()
+  val c = s.connect()?
+  for text in ["", "   ", ";", "-- a comment\n ; "]
+    assert(sqlRefusal(c, text) == "Q8015", s"`$text`")
+  c.close()
+
+@test("SQL text with more than one statement is Q8016; one trailing semicolon is fine")
+sqlTwoStatements() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("q8016")
+  defer s.stop()
+  val c = s.connect()?
+  assert(sqlRefusal(c, "SELECT 1::int64 AS n; SELECT 2::int64 AS n") == "Q8016")
+  assert(c.sql("SELECT 1::int64 AS n;")?.rows.length == 1)
+  c.close()
+
+@test("transaction control over ExecuteSql is Q8017")
+sqlTransactionControl() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("q8017")
+  defer s.stop()
+  val c = s.connect()?
+  for text in ["BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT a", "RELEASE a", "ROLLBACK TO a"]
+    assert(sqlRefusal(c, text) == "Q8017", text)
+  c.close()
+
+@test("below wire 1.2 the client refuses SQL text with C0010 before sending it, so the connection lives")
+sqlBelowOneTwo() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("old")
+  defer s.stop()
+  for minor in [long(0), long(1)]
+    val c = client.connect(TernConfig(socket = Some(s.socket), password = Some(TestPassword), wireVersions = [(1, minor)]))?
+    assert(c.session.map(x -> x.wireMinor) == Some(minor))
+    assert(codeOf(c.sql("SELECT 1::int64 AS n")) == "C0010")
+    assert(codeOf(c.sql("SELECT $1::int64 AS n", 1)) == "C0010")
+    assert(codeOf(c.prepareSql("SELECT 1::int64 AS n")) == "C0010")
+    c.ping()?
+    val p = c.prepare(valuesEnvelope([I64], [("x", I64)], [[param(0)]]))?
+    assert(p.paramTypes == [I64])
+    assert(c.executePrepared(p, 3)?.rows.length == 1)
+    c.close()?
+  Ok(())
+
+@test("SQL text with parameters inside an explicit transaction")
+sqlInTransaction() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("sqltx")
+  defer s.stop()
+  val c = s.connect()?
+  val t = c.begin()?
+  assert(t.sql("SELECT $1::int64 AS n", 5)?.rows(0).get[long]("n")? == 5)
+  t.commit()?
+  c.close()
+
+@test("a prepared SQL handle whose table changes shape answers W2007")
+preparedShapeChange() -> Result[unit, TernError]
+  if !live() then return Ok(())
+  val s = startServer("w2007")
+  defer s.stop()
+  val c = s.connect()?
+  c.sql("CREATE TABLE t (id int64 PRIMARY KEY)")?
+  val p = c.prepareSql("SELECT * FROM t")?
+  assert(c.executePrepared(p)?.rows.isEmpty)
+  c.sql("ALTER TABLE t ADD COLUMN x int64")?
+  assert(codeOf(c.executePrepared(p)) == "W2007")
   c.close()

@@ -109,7 +109,8 @@ data Message
   )
   Pong(opaque: long)
   Goodbye(code: string, message: string, graceMs: long)
-  Prepared(shape: Vector[byte], catalogVersion: long, resultType: Option[TernType])
+  // `params`, the statement's parameter types, is present from wire 1.2 (§3.6 rule 3).
+  Prepared(shape: Vector[byte], catalogVersion: long, resultType: Option[TernType], params: Option[Vector[TernType]])
   ResultHeader(txid: long, snapshot: long, shape: Vector[byte], resultType: Option[TernType])
   BatchMessage(payload: Vector[byte])
   Complete(counts: Vector[long], commit: Option[long])
@@ -189,7 +190,7 @@ impl Message
     Ready(_, _, _, _, _, _, _, _) -> TypeReady
     Pong(_) -> TypePong
     Goodbye(_, _, _) -> TypeGoodbye
-    Prepared(_, _, _) -> TypePrepared
+    Prepared(_, _, _, _) -> TypePrepared
     ResultHeader(_, _, _, _) -> TypeResultHeader
     BatchMessage(_) -> TypeBatch
     Complete(_, _) -> TypeComplete
@@ -252,9 +253,12 @@ impl Message
         o.uvar(id).uvar(long(role)).uvar(inFlight).uvar(txns).uvar(maxMessage).uvar(horizon).uvar(catalog).binV(final)
       Pong(n) -> o.u64(n)
       Goodbye(code, message, grace) -> o.str(code).str(message).uvar(grace)
-      Prepared(shape, catalog, t) ->
+      Prepared(shape, catalog, t, params) ->
         o.raw(shape.toArray()).uvar(catalog)
         optType(o, t)
+        if params is Some(types)
+          o.uvar(long(types.length))
+          for ty in types do ty.encode(o)
       ResultHeader(txid, snapshot, shape, t) ->
         o.uvar(txid).uvar(snapshot).raw(shape.toArray())
         optType(o, t)
@@ -314,8 +318,9 @@ private errorPayload(o: Out, e: ServerError)
 
 object Message
   // The message of type `kind` whose payload is `payload`, which must be exactly what its grammar
-  // consumes (§1.4 rule 4); any defect is `W1001`.
-  decode(kind: int, payload: Array[byte]) -> Result[Message, TernError]
+  // consumes (§1.4 rule 4); any defect is `W1001`. `wireMinor` is the negotiated minor of wire 1,
+  // which decides whether `ExecuteSql` and `PrepareSql` exist and `Prepared.params` is present.
+  decode(kind: int, payload: Array[byte], wireMinor: long = 0) -> Result[Message, TernError]
     val r = In(payload)
     val m: Message = kind match
       0x01 ->
@@ -348,6 +353,7 @@ object Message
           _ -> ByDigest(r.bytes(32)?.toVector)
         ExecutePrepared(txn, implicit, options, plan, r.binV()?)
       0x13 -> ClosePrepared(r.uvar()?)
+      0x14 | 0x15 if wireMinor < 2 -> return r.fail(s"message type $kind below wire 1.2")
       0x14 ->
         val txn = r.uvar()?
         val implicit = implicitOf(r)?
@@ -372,7 +378,11 @@ object Message
         Ready(id, int(role), r.uvar()?, r.uvar()?, r.uvar()?, r.uvar()?, r.uvar()?, r.binV()?)
       0x84 -> Pong(r.u64()?)
       0x85 -> Goodbye(r.str()?, r.str()?, r.uvar()?)
-      0x90 -> Prepared(r.bytes(32)?.toVector, r.uvar()?, optTypeOf(r)?)
+      0x90 ->
+        val shape = r.bytes(32)?.toVector
+        val catalog = r.uvar()?
+        val t = optTypeOf(r)?
+        Prepared(shape, catalog, t, if wireMinor >= 2 then Some(typesOf(r)?) else None)
       0x91 -> ResultHeader(r.uvar()?, r.uvar()?, r.bytes(32)?.toVector, optTypeOf(r)?)
       0x92 -> BatchMessage(r.bytes(r.remaining)?.toVector)
       0x93 ->
@@ -430,6 +440,16 @@ private optTypeOf(r: In) -> Result[Option[TernType], TernError]
   val t = TernType.decode(typed)?
   r.at = typed.at
   Ok(Some(t))
+
+// A `list<node Type>`; a type that does not decode is `W1001` (§3.6 rule 3).
+private typesOf(r: In) -> Result[Vector[TernType], TernError]
+  val n = r.count()?
+  val out = Buffer[TernType]()
+  var i = 0
+  while i < n
+    out.addOne(TernType.decode(r)?)
+    i += 1
+  Ok(out.toVector)
 
 private implicitOf(r: In) -> Result[Option[TxnOptions], TernError] =
   if r.tag()? then Ok(Some(txnOptionsOf(r)?)) else Ok(None)

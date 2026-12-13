@@ -35,15 +35,17 @@ main() -> Result[unit, TernError]
 connects to that Unix-domain socket; otherwise to `host:port` (default port 7365) over TLS 1.3,
 trusting the machine's authorities and `trustedPem`. `methods` lists the authentication methods
 offered, most preferred first: `scram-sha-256` (with `password`), `token` (with `token`) and `peer`
-(Unix only). `defaults` sets the connection's isolation, durability and timeouts.
+(Unix only). `defaults` sets the connection's isolation, durability and timeouts. The client offers
+wire 1.2; where a server negotiates 1.0 or 1.1, the SQL text calls fail with `C0010` before anything
+is sent.
 
 ## Requests
 
 | Call | Sends |
 |---|---|
 | `c.execute(envelope, params*)` | `Execute` of a query-tree envelope; the parameters are encoded by the types the envelope declares |
-| `c.sql(text, params*)` | `ExecuteSql`; parameter types are taken from the values |
-| `c.prepare(envelope)`, `c.prepareSql(text)` | `Prepare` / `PrepareSql` under a new handle |
+| `c.sql(text, params*)` | `ExecuteSql` (wire 1.2); with parameters, a `PrepareSql` with handle 0 first, whose `Prepared.params` gives the types they are encoded by |
+| `c.prepare(envelope)`, `c.prepareSql(text)` | `Prepare` / `PrepareSql` (wire 1.2) under a new handle |
 | `c.executePrepared(stmt, params*)`, `c.closePrepared(stmt)` | `ExecutePrepared` / `ClosePrepared` |
 | `c.begin(options)` then `t.execute`, `t.sql`, `t.savepoint`, `t.rollbackTo`, `t.release`, `t.commit`, `t.rollback` | an explicit transaction |
 | `c.transaction(t -> ...)` | commits where the body succeeds, rolls back where it fails |

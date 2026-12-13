@@ -1,9 +1,8 @@
 module org.terndb.client
 
 // Parameter blocks (§4.2): values encoded row-major by the statement's declared parameter types, as
-// the query tree's §12.6 encodes them. Where the types come from is kept here alone: a tree envelope
-// declares them itself, and for SQL text they are taken from the values until the server reports
-// them.
+// the query tree's §12.6 encodes them. A tree envelope declares its types itself; for SQL text the
+// server reports them in `Prepared.params`.
 
 // The declared parameter types of the tree envelope `envelope` (`uvar major, uvar minor,
 // list<ParamDecl>`), read from its head.
@@ -17,31 +16,6 @@ envelopeParamTypes(envelope: Vector[byte]) -> Result[Vector[TernType], TernError
   while i < n
     if r.tag()? then r.str()?
     out.addOne(TernType.decode(r)?)
-    i += 1
-  Ok(out.toVector)
-
-// The types SQL parameters are sent as, taken from the values: `bool`, `int64`, `int128`,
-// `float64`, `decimal(38, s)`, `text` and `bytes`, each nullable where the value is null (a null
-// alone is a nullable `text`).
-inferredTypes(values: Vector[TernValue]) -> Result[Vector[TernType], TernError]
-  val out = Buffer[TernType]()
-  var i = 0
-  while i < values.length
-    val t: TernType = values(i) match
-      Null -> NullableType(Scalar(KindText, []))
-      Bool(_) -> Scalar(KindBool, [])
-      Int(_) -> Scalar(KindInt64, [])
-      BigInteger(_) -> Scalar(KindInt128, [])
-      Float(_) -> Scalar(KindFloat64, [])
-      Decimal(d) -> Scalar(KindDecimal, [38, long(if d.scale < 0 then 0 else d.scale)])
-      Text(_) -> Scalar(KindText, [])
-      Bytes(_) -> Scalar(KindBytes, [])
-      Uuid(_) -> Scalar(KindUuid, [])
-      DateValue(_) -> Scalar(KindDate, [])
-      Timestamp(_) -> Scalar(KindTimestamp, [])
-      Timestamptz(_) -> Scalar(KindTimestamptz, [])
-      v -> return Err(BadParam(i, s"no type can be inferred for $v; send it through a tree envelope"))
-    out.addOne(t)
     i += 1
   Ok(out.toVector)
 

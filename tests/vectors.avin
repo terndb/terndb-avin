@@ -19,21 +19,32 @@ import org.terndb.client.{
   Record,
   Relation,
   Text,
-  Int
+  Int,
+  Prepared,
+  ExecuteSql,
+  PrepareSql,
+  ExecOptions,
+  Scalar,
+  KindInt64,
+  encodeParams
 }
 
-data Vector0(name: string, c2s: bool, expect: string, octets: Array[byte])
+// A vector: its name, direction, expectation, octets, and the wire minor it is at (2 where its
+// `# spec:` line says wire 1.2, else 0).
+data Vector0(name: string, c2s: bool, expect: string, octets: Array[byte], minor: long)
 
 private load(name: string) -> Vector0
   val text = fs.readText(s"tests/vectors/wire/$name.txt").getOrElse("")
   var c2s = false
   var expect = ""
   var hex = ""
+  var minor: long = 0
   for line in text.split("\n")
     if line.startsWith("# direction:") then c2s = line.contains("c2s")
     elif line.startsWith("# expect:") then expect = line.slice(10, line.byteLength).trim
+    elif line.startsWith("# spec:") then minor = if line.contains("wire 1.2") then 2 else 0
     elif !line.startsWith("#") then hex = hex + line.replace(" ", "").replace("\t", "")
-  Vector0(name, c2s, expect, fromHex(hex).getOrElse([]).toArray())
+  Vector0(name, c2s, expect, fromHex(hex).getOrElse([]).toArray(), minor)
 
 // Every message of a vector, decoding frames as its receiver would.
 private envelopes(v: Vector0) -> Result[Vector[Envelope], TernError]
@@ -58,7 +69,7 @@ private roundTrip(name: string) -> Vector[Message]
   val again = Buffer[byte]()
   val messages = Buffer[Message]()
   for e in envs
-    val m = Message.decode(e.kind, e.payload)
+    val m = Message.decode(e.kind, e.payload, v.minor)
     assert(m.isOk, s"$name: $m")
     val msg = m.getOrElse(Message.Terminate)
     messages.addOne(msg)
@@ -72,7 +83,7 @@ private refused(name: string) -> string
     Err(e) -> e.code
     Ok(envs) ->
       for e in envs
-        if Message.decode(e.kind, e.payload) is Err(err) then return err.code
+        if Message.decode(e.kind, e.payload, v.minor) is Err(err) then return err.code
       "accepted"
 
 @test("every accept vector decodes and re-encodes to its octets")
@@ -84,9 +95,43 @@ acceptVectors()
     "txn-committed", "txn-committed-empty", "transaction-status", "txn-status-committed",
     "txn-status-aborted", "txn-status-in-progress", "result-header", "batch", "batch-nullable",
     "batch-nullable-no-null", "complete", "error-validation", "error-commit-unknown", "cancel",
-    "credit", "goodbye"
+    "credit", "goodbye", "execute-sql", "prepare-sql", "prepared-params"
   ]
     roundTrip(name)
+
+@test("prepared-params carries the envelope's one parameter type, int64; prepared, at wire 1.0, carries none")
+preparedParams()
+  val (shape, catalog, t, params) = roundTrip("prepared")(0) match
+    Prepared(s, c, ty, p) -> (s, c, ty, p)
+    other -> fail(s"prepared: $other")
+  assertEq(params, None)
+  assertEq(roundTrip("prepared-params"), [Prepared(shape, catalog, t, Some([Scalar(KindInt64, [])]))])
+
+@test("prepared-params read as wire 1.0 has trailing octets (W1001); prepared read as 1.2 ends early (W1001)")
+preparedParamsWrongMinor()
+  for (name, minor) in [("prepared-params", long(0)), ("prepared", long(2))]
+    val envs = envelopes(load(name)).getOrElse([])
+    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, minor)), "W1001", name)
+
+@test("execute-sql decodes to its stated fields")
+executeSql()
+  roundTrip("execute-sql")(0) match
+    ExecuteSql(txn, implicit, options, sql, params, prepareAs) ->
+      assertEq(txn, long(0))
+      assert(implicit.isEmpty)
+      assertEq(options, ExecOptions())
+      assertEq(sql, "SELECT id FROM app.t WHERE id = $1")
+      assertEq(params, encodeParams([Scalar(KindInt64, [])], [[Int(42)]]).getOrElse([]))
+      assertEq(prepareAs, Some(long(9)))
+    other -> fail(s"execute-sql: $other")
+
+@test("ExecuteSql and PrepareSql do not exist below wire 1.2: W1001")
+sqlMessagesBelowOneTwo()
+  for name in ["execute-sql", "prepare-sql"]
+    val envs = envelopes(load(name)).getOrElse([])
+    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, 0)), "W1001", name)
+    assertEq(codeOf(Message.decode(envs(0).kind, envs(0).payload, 1)), "W1001", name)
+  assertEq(roundTrip("prepare-sql"), [PrepareSql(7, "SELECT 1")])
 
 @test("params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)")
 paramsTrailingOctets()
@@ -106,7 +151,7 @@ rejectVectors()
   for (name, code) in [
     ("frame-reserved-nonzero", "W1001"), ("frame-flag-bit1", "W1001"), ("frame-unknown-type", "W1001"),
     ("frame-wrong-direction", "W1001"), ("fragment-type-change", "W1007"),
-    ("hello-versions-not-descending", "W1001"), ("uvar-non-minimal", "W1001")
+    ("hello-versions-not-descending", "W1001"), ("uvar-non-minimal", "W1001"), ("prepare-sql-invalid-utf8", "W1001")
   ]
     val got = refused(name)
     assert(got == code, s"$name: refused with $got, expected $code")

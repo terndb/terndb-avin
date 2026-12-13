@@ -44,8 +44,7 @@ import org.terndb.client.{
   Variant,
   Relation,
   Range,
-  encodeParams,
-  inferredTypes
+  encodeParams
 }
 
 private s(kind: int, args: Vector[long] = []) -> TernType = Scalar(kind, args)
@@ -282,9 +281,3 @@ multirangeParam()
   assertEq(one(t, Relation([])), "00")
   assertEq(one(t, Relation([Range(0x06, Int(1), Int(2)), Range(0x10, Int(4), Null)])), "02" + "060100000002000000" + "1004000000")
   assertEq(refused(t, Relation([Int(1)])), "C0005")
-
-@test("SQL parameter types are inferred from the values; a null alone is a nullable text")
-inferred()
-  val ts = inferredTypes([Null, Bool(true), Int(1), Text("x"), Bytes(NoBytes)]).getOrElse(fail("refused"))
-  assertEq(ts, [NullableType(s(8)), s(0), s(3), s(8), s(9)])
-  assertEq(codeOf(inferredTypes([Record([])])), "C0005")

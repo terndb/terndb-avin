@@ -28,7 +28,7 @@ data TernConfig(
     maxFrameSize: long = 1048576,
     defaults: SessionDefaults = SessionDefaults(),
     // The wire versions offered: `[(major, max_minor)]`, majors descending.
-    wireVersions: Vector[(long, long)] = [(1, 0)],
+    wireVersions: Vector[(long, long)] = [(1, 2)],
     treeVersions: Vector[(long, long)] = [(1, 1)]
 )
 
@@ -64,6 +64,9 @@ class Connection(
   var isClosed = false
   // The `Goodbye` the server sent, if any.
   var goodbye: Option[(string, string)] = None
+
+  // The negotiated minor of wire 1; 0 before the handshake settles it.
+  wireMinor -> long = session.map(s -> s.wireMinor).getOrElse(0)
 
   // A new request id, greater than every one used (§1.5 rule 1).
   newStream() -> long
@@ -126,7 +129,7 @@ class Connection(
   receiveOn(stream: long) -> Result[Message, TernError]
     val env = receive()?
     if env.stream != stream then return Err(broken(Protocol("W1001", s"a response on stream ${env.stream}, which is not open")))
-    Message.decode(env.kind, env.payload).mapErr(e -> broken(e))
+    Message.decode(env.kind, env.payload, wireMinor).mapErr(e -> broken(e))
 
   // Runs the handshake (§2.1).
   handshake() -> Result[unit, TernError]
@@ -198,38 +201,49 @@ class Connection(
     val block = encodeParams(types, [params.map(p -> p.toTern)])?
     start(Execute(0, None, ExecOptions(), envelope, block, None))?.collect()
 
-  // Runs the SQL text `sql` with `params` (their types taken from the values).
-  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError]
-    val values = params.map(p -> p.toTern)
-    val block = encodeParams(inferredTypes(values)?, [values])?
-    start(ExecuteSql(0, None, ExecOptions(), text, block, None))?.collect()
+  // Runs the SQL text `sql` (one statement) with `params`, encoded by the types the server gives
+  // its `$1`, `$2`, …: with parameters, the text is described first by a `PrepareSql` with handle 0
+  // (§4.7 rule 6). Needs wire 1.2.
+  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError] = sqlIn(0, text, params.map(p -> p.toTern))
 
-  // Prepares the SQL text `sql` under a new handle.
+  // `ExecuteSql` of `text` on the transaction `txn` (0 for an implicit one).
+  sqlIn(txn: long, text: string, values: Vector[TernValue]) -> Result[QueryResult, TernError]
+    needsSql("ExecuteSql")?
+    val types = if values.isEmpty then [] else prepared(0, PrepareSql(0, text))?.paramTypes
+    val block = encodeParams(types, [values])?
+    start(ExecuteSql(txn, None, ExecOptions(), text, block, None))?.collect()
+
+  // Prepares the SQL text `sql` under a new handle; its parameter types are the server's. Needs
+  // wire 1.2.
   prepareSql(text: string) -> Result[PreparedStatement, TernError]
+    needsSql("PrepareSql")?
     val handle = newHandle()
     prepared(handle, PrepareSql(handle, text))
+
+  // Fails, before anything is sent, where the negotiated wire version has no SQL text (§2.2 rule 6).
+  private needsSql(what: string) -> Result[unit, TernError] =
+    if isClosed || isBroken then Err(ConnectionClosed)
+    elif wireMinor < 2 then Err(Unsupported(s"$what needs wire 1.2; the server negotiated 1.$wireMinor"))
+    else Ok(())
 
   // Prepares the tree envelope `envelope` under a new handle.
   prepare(envelope: Vector[byte]) -> Result[PreparedStatement, TernError]
     val handle = newHandle()
     val stmt = prepared(handle, Prepare(handle, envelope))?
-    Ok(PreparedStatement(handle, stmt.shape, stmt.resultType, Some(envelopeParamTypes(envelope)?)))
+    if wireMinor >= 2 then Ok(stmt) else Ok(PreparedStatement(handle, stmt.shape, stmt.resultType, envelopeParamTypes(envelope)?))
 
   private prepared(handle: long, m: Message) -> Result[PreparedStatement, TernError]
     val stream = newStream()
     send(stream, m)?
     receiveOn(stream)? match
-      Prepared(shape, _, t) -> Ok(PreparedStatement(handle, shape, t, None))
+      Prepared(shape, _, t, params) -> Ok(PreparedStatement(handle, shape, t, params.getOrElse([])))
       ErrorMessage(e) -> Err(Server(e))
       other -> Err(broken(Protocol("W1001", s"$other in answer to a prepare")))
 
-  // Runs a prepared statement with `params`.
+  // Runs a prepared statement with `params`, encoded by its parameter types.
   executePrepared(stmt: PreparedStatement, params: ToTern*) -> Result[QueryResult, TernError]
     val values = params.map(p -> p.toTern)
-    val types = stmt.paramTypes match
-      Some(t) -> t
-      None -> inferredTypes(values)?
-    val block = encodeParams(types, [values])?
+    val block = encodeParams(stmt.paramTypes, [values])?
     start(ExecutePrepared(0, None, ExecOptions(), ByHandle(stmt.handle), block))?.collect()
 
   // Releases a prepared statement's handle.
@@ -302,8 +316,8 @@ private offered(versions: Vector[(long, long)], major: long, minor: long) -> boo
   versions.exists(v -> v.0 == major && minor <= v.1)
 
 // A statement prepared on the server: its handle, shape digest, result type, and the parameter
-// types it is encoded by where they are known.
-data PreparedStatement(handle: long, shape: Vector[byte], resultType: Option[TernType], paramTypes: Option[Vector[TernType]])
+// types its parameters are encoded by (`Prepared.params` from wire 1.2, the envelope's before).
+data PreparedStatement(handle: long, shape: Vector[byte], resultType: Option[TernType], paramTypes: Vector[TernType])
 
 // An explicit transaction on a connection (§5).
 class Transaction(val connection: Connection, val txn: long, val txid: long, val snapshot: long)
@@ -313,10 +327,8 @@ class Transaction(val connection: Connection, val txn: long, val txid: long, val
     connection.start(Execute(txn, None, ExecOptions(), envelope, block, None))?.collect()
 
   // Runs the SQL text `text` in the transaction.
-  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError]
-    val values = params.map(p -> p.toTern)
-    val block = encodeParams(inferredTypes(values)?, [values])?
-    connection.start(ExecuteSql(txn, None, ExecOptions(), text, block, None))?.collect()
+  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError] =
+    connection.sqlIn(txn, text, params.map(p -> p.toTern))
 
   // Commits, answering the commit number (absent for a transaction that wrote nothing).
   commit() -> Result[Option[long], TernError]

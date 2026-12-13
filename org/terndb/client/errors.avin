@@ -67,6 +67,9 @@ data TernError
   PoolBusy
   // The pool is closed.
   PoolClosed
+  // A request the negotiated wire version does not have, refused before it is sent (an `ExecuteSql`
+  // or `PrepareSql` below wire 1.2).
+  Unsupported(message: string)
 
 impl TernError
   // The stable code: the server's `entries(0).code`, the broken rule's, or the client's own for
@@ -84,6 +87,7 @@ impl TernError
     PoolTimedOut -> "C0007"
     PoolBusy -> "C0008"
     PoolClosed -> "C0009"
+    Unsupported(_) -> "C0010"
 
   // Whether the request had no effect and may be sent again (§8.1 rule 5).
   retryable -> bool = self match
@@ -107,3 +111,4 @@ private describe(e: TernError) -> string = e match
   PoolTimedOut -> "C0007: no pooled connection came free in time"
   PoolBusy -> "C0008: the pool's waiting line is full"
   PoolClosed -> "C0009: the pool is closed"
+  Unsupported(m) -> s"C0010: $m"
