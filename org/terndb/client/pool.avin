@@ -16,11 +16,16 @@ class TernPool(private val pool: Pool[Connection, TernError]): Sendable
     flattened(pool.lease(l -> lent(l, f)))
 
   // `use(f)`, waiting for a connection for at most `timeout`.
-  use[R: Sendable](timeout: Duration, @isolating f: (Connection) -> Result[R, TernError]) -> Result[R, TernError] =
+  use[R: Sendable](
+      timeout: Duration,
+      @isolating f: (Connection) -> Result[R, TernError],
+  ) -> Result[R, TernError] =
     flattened(pool.lease(timeout, l -> lent(l, f)))
 
   // Runs `f` in a transaction on a pooled connection.
-  transaction[R: Sendable](@isolating f: (Transaction) -> Result[R, TernError]) -> Result[R, TernError] =
+  transaction[R: Sendable](
+      @isolating f: (Transaction) -> Result[R, TernError]
+  ) -> Result[R, TernError] =
     use(c -> c.transaction(f))
 
   // Runs the SQL text `text` on a pooled connection.
@@ -45,28 +50,33 @@ object TernPool
       maxSize: int = 10,
       minIdle: int = 0,
       acquireTimeout: Option[Duration] = None,
-      maxWaiting: Option[int] = None
+      maxWaiting: Option[int] = None,
   ) -> TernPool = TernPool(
     Pool[Connection, TernError](
       () -> connect(config),
       maxSize,
       minIdle,
-      validate = Some(c -> !c.isBroken && !c.isClosed),
+      validate = Some(c -> not c.isBroken and not c.isClosed),
       destroy = Some(c -> discard(c)),
       acquireTimeout = acquireTimeout,
-      maxWaiting = maxWaiting
+      maxWaiting = maxWaiting,
     )
   )
 
 private discard(c: Connection)
   _ = c.close()
 
-private lent[R](l: Lease[Connection], @isolating f: (Connection) -> Result[R, TernError]) -> Result[R, TernError]
+private lent[R](
+    l: Lease[Connection],
+    @isolating f: (Connection) -> Result[R, TernError],
+) -> Result[R, TernError]
   defer
-    if l.resource.isBroken || l.resource.isClosed then l.markBroken()
+    if l.resource.isBroken or l.resource.isClosed then l.markBroken()
   f(l.resource)
 
-private flattened[R](r: Result[Result[R, TernError], PoolError[TernError]]) -> Result[R, TernError] = r match
+private flattened[R](
+    r: Result[Result[R, TernError], PoolError[TernError]]
+) -> Result[R, TernError] = r match
   Ok(inner) -> inner
   Err(AcquireTimedOut) -> Err(PoolTimedOut)
   Err(QueueFull) -> Err(PoolBusy)

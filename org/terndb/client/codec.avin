@@ -36,7 +36,7 @@ class Out()
 
   // `n`, which is not negative, as a minimal unsigned LEB128.
   uvar(n: long) -> Out
-    require(n >= 0, "a uvar is not negative")
+    require n >= 0, "a uvar is not negative"
     var rest = n
     while rest >= 0x80
       bytes.addOne(byte(int.wrap((rest & 0x7f) | 0x80)))
@@ -113,7 +113,9 @@ class In(val data: Array[byte], val code: string = "W1001")
     Err(Protocol(if code == "Q1001" then "Q1003" else code, message))
 
   private need(n: int) -> Result[unit, TernError] =
-    if n < 0 || n > data.length - at then fail(s"the payload ends early: $n octets wanted, $remaining left") else Ok(())
+    if n < 0 or n > data.length - at then fail(
+      s"the payload ends early: $n octets wanted, $remaining left"
+    ) else Ok(())
 
   u8() -> Result[int, TernError]
     need(1)?
@@ -158,10 +160,10 @@ class In(val data: Array[byte], val code: string = "W1001")
     while true
       if shift > 63 then return fail("a uvar longer than ten octets")
       val b = u8()?
-      if shift == 63 && (b & 0x7e) != 0 then return fail("a uvar past 2^64 - 1")
+      if shift == 63 and (b & 0x7e) != 0 then return fail("a uvar past 2^64 - 1")
       n = n | (long(b & 0x7f) << long(shift))
       if (b & 0x80) == 0
-        if b == 0 && shift > 0 then return nonCanonical("a non-minimal uvar")
+        if b == 0 and shift > 0 then return nonCanonical("a non-minimal uvar")
         return Ok(n)
       shift += 7
     Ok(n)

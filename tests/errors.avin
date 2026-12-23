@@ -4,26 +4,63 @@ module tests
 // client raises itself is fatal and not retryable, and a server error is retryable exactly when the
 // server's `Error` says so, which for the registry's retryable `W` codes it does.
 
-import org.terndb.client.{TernError, ServerError, ErrorEntry, Protocol, Auth, Server as ServerFailure, Unaffected, ConnectionClosed, PoolBusy, PoolTimedOut, PoolClosed, BadParam}
+import org.terndb.client.{
+  TernError,
+  ServerError,
+  ErrorEntry,
+  Protocol,
+  Auth,
+  Server as ServerFailure,
+  Unaffected,
+  ConnectionClosed,
+  PoolBusy,
+  PoolTimedOut,
+  PoolClosed,
+  BadParam,
+}
 
 // The `W` rows of `errors.md` §5: code, fatal, retryable (`W2011` is fatal in the handshake only).
 private val Registry: Vector[(string, bool, bool)] = [
-  ("W1001", true, false), ("W1003", true, false), ("W1004", true, false), ("W1005", true, false),
-  ("W1006", true, false), ("W1007", true, false), ("W1008", true, false), ("W2001", false, false),
-  ("W2002", false, false), ("W2003", false, false), ("W2004", false, true), ("W2005", false, false),
-  ("W2006", false, false), ("W2007", false, false), ("W2008", false, true), ("W2010", false, false),
-  ("W2011", false, false), ("W2012", false, false), ("W2014", false, false), ("W2016", false, false),
-  ("W2018", false, false), ("W3001", true, false), ("W3002", true, false), ("W3003", true, false),
-  ("W3004", true, false), ("W4001", false, true), ("W4002", false, false)
+  ("W1001", true, false),
+  ("W1003", true, false),
+  ("W1004", true, false),
+  ("W1005", true, false),
+  ("W1006", true, false),
+  ("W1007", true, false),
+  ("W1008", true, false),
+  ("W2001", false, false),
+  ("W2002", false, false),
+  ("W2003", false, false),
+  ("W2004", false, true),
+  ("W2005", false, false),
+  ("W2006", false, false),
+  ("W2007", false, false),
+  ("W2008", false, true),
+  ("W2010", false, false),
+  ("W2011", false, false),
+  ("W2012", false, false),
+  ("W2014", false, false),
+  ("W2016", false, false),
+  ("W2018", false, false),
+  ("W3001", true, false),
+  ("W3002", true, false),
+  ("W3003", true, false),
+  ("W3004", true, false),
+  ("W4001", false, true),
+  ("W4002", false, false),
 ]
 
 private registered(code: string) -> (string, bool, bool) =
   Registry.find(r -> r.0 == code).getOrElse(fail(s"$code is not in the registry"))
 
 private serverError(code: string, retryable: bool) -> TernError =
-  ServerFailure(ServerError([ErrorEntry(code, "m", "", [], None)], retryable, Unaffected, None, None))
+  ServerFailure(
+    ServerError([ErrorEntry(code, "m", "", [], None)], retryable, Unaffected, None, None)
+  )
 
-@test("every W code the client raises as a protocol failure is fatal and not retryable, as registered")
+@test(
+  "every W code the client raises as a protocol failure is fatal and not retryable, as registered"
+)
 protocolCodes()
   for code in ["W1001", "W1003", "W1004", "W1007", "W1008"]
     val (_, fatal, retryable) = registered(code)
@@ -31,7 +68,9 @@ protocolCodes()
     assertEqAt(Protocol(code, "x").retryable, retryable, code)
     assertEq(Protocol(code, "x").code, code)
 
-@test("every W code the client raises as an authentication failure is fatal and not retryable, as registered")
+@test(
+  "every W code the client raises as an authentication failure is fatal and not retryable, as registered"
+)
 authCodes()
   for code in ["W3001", "W3002"]
     val (_, fatal, retryable) = registered(code)
@@ -49,6 +88,6 @@ serverCodes()
 clientCodes()
   assert(PoolBusy.retryable)
   assert(PoolTimedOut.retryable)
-  assert(!PoolClosed.retryable)
-  assert(!ConnectionClosed.retryable)
-  assert(!BadParam(0, "x").retryable)
+  assert(not PoolClosed.retryable)
+  assert(not ConnectionClosed.retryable)
+  assert(not BadParam(0, "x").retryable)

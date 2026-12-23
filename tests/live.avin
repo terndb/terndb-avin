@@ -5,9 +5,11 @@ module tests
 import avin.threads.{sleep, spawn}
 import avin.time.millis
 import org.terndb.client
+
 import org.terndb.client.{
-  BagType, Bits, Connection, ExecOptions, Execute, FromRow, Int, KindInt32, KindInt64, KindText, NullableType, Null, RecordType,
-  Relation, Record, Scalar, TernConfig, TernError, TernPool, Text, TernValue
+  BagType, Bits, Connection, ExecOptions, Execute, FromRow, Int, KindInt32, KindInt64, KindText,
+  NullableType, Null, RecordType, Relation, Record, Scalar, TernConfig, TernError, TernPool, Text,
+  TernValue
 }
 
 private val I64 = Scalar(KindInt64, [])
@@ -16,12 +18,16 @@ data Pair(x: long, label: string) derives FromRow
 
 @test("connects with SCRAM, pings, and runs a parameterised tree")
 connectsAndRuns() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("run")
   defer s.stop()
   val c = s.connect()?
   c.ping()?
-  val env = valuesEnvelope([I64], [("x", I64), ("label", Scalar(8, []))], [[param(0), textLiteral("one")]])
+  val env = valuesEnvelope(
+    [I64],
+    [("x", I64), ("label", Scalar(8, []))],
+    [[param(0), textLiteral("one")]],
+  )
   val r = c.execute(env, 50)?
   assert(r.rows.length == 1, s"$r")
   assert(r.rows(0).get[long]("x")? == 50)
@@ -31,7 +37,7 @@ connectsAndRuns() -> Result[unit, TernError]
 
 @test("an empty result has no rows and a count of zero")
 emptyResult() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("empty")
   defer s.stop()
   val c = s.connect()?
@@ -42,20 +48,25 @@ emptyResult() -> Result[unit, TernError]
 
 @test("nested relations, an all-null column and unicode text decode")
 nestedNullUnicode() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("nested")
   defer s.stop()
   val c = s.connect()?
   val inner = RecordType([("y", I64)])
-  val nested = (b: string) -> relationOf(valuesRel(b, [("y", I64)], [[int64Literal(1)], [int64Literal(2)]]))
+  val nested = (b: string) -> relationOf(
+    valuesRel(b, [("y", I64)], [[int64Literal(1)], [int64Literal(2)]])
+  )
   val env = valuesEnvelope(
     [],
     [("n", BagType(inner)), ("z", NullableType(I64)), ("t", Scalar(8, []))],
-    [[nested("w1"), nullOf(I64), textLiteral("héllo ✓ 𝄞")], [nested("w2"), nullOf(I64), textLiteral("")]]
+    [
+      [nested("w1"), nullOf(I64), textLiteral("héllo ✓ 𝄞")],
+      [nested("w2"), nullOf(I64), textLiteral("")],
+    ],
   )
   val r = c.execute(env)?
   assert(r.rows.length == 2, s"$r")
-  assert(r.rows(0).values(1) == Null && r.rows(1).values(1) == Null)
+  assert(r.rows(0).values(1) == Null and r.rows(1).values(1) == Null)
   assert(r.rows(0).get[string]("t")? == "héllo ✓ 𝄞")
   r.rows(0).values(0) match
     Relation(items) -> assert(items.length == 2)
@@ -64,7 +75,7 @@ nestedNullUnicode() -> Result[unit, TernError]
 
 @test("a wrong password fails with W3001")
 wrongPassword() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("auth")
   defer s.stop()
   client.connect(s.config("not-it")) match
@@ -74,17 +85,19 @@ wrongPassword() -> Result[unit, TernError]
 
 @test("a wire major the server lacks fails with W1005")
 versionMismatch() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("version")
   defer s.stop()
-  client.connect(TernConfig(socket = Some(s.socket), password = Some(TestPassword), wireVersions = [(9, 0)])) match
+  client.connect(
+    TernConfig(socket = Some(s.socket), password = Some(TestPassword), wireVersions = [(9, 0)])
+  ) match
     Err(e) -> assert(e.code == "W1005", s"$e")
     Ok(_) -> fail("connected at wire 9")
   Ok(())
 
 @test("a cancel racing completion ends the request once, either way")
 cancelRace() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("cancel")
   defer s.stop()
   val c = s.connect()?
@@ -98,7 +111,7 @@ cancelRace() -> Result[unit, TernError]
 
 @test("savepoints: set, roll back to, release, then commit")
 savepoints() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("txn")
   defer s.stop()
   val c = s.connect()?
@@ -113,9 +126,12 @@ savepoints() -> Result[unit, TernError]
   c.close()
 
 // TODO: un-ignore when terndb serve sends Goodbye on SIGTERM (wire-protocol.md §5 rule 5)
-@test("a server that goes away mid-session fails the next request without hanging", ignore: "after SIGTERM terndb serve still answers Ping on an open connection 500 ms later")
+@test(
+    "a server that goes away mid-session fails the next request without hanging",
+    ignore: "after SIGTERM terndb serve still answers Ping on an open connection 500 ms later",
+)
 serverGone() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("gone")
   val c = s.connect()?
   s.stop()
@@ -127,13 +143,16 @@ serverGone() -> Result[unit, TernError]
 
 @test("handlers on many threads share one pool; ping; close waits for a query in flight")
 pool() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("pool")
   defer s.stop()
   val db = TernPool.open(s.config(), maxSize = 3)
   db.ping()?
   val env = valuesEnvelope([I64], [("x", I64)], [[param(0)]])
-  val threads = Vector.tabulate(12, i -> spawn(() -> db.execute(env, Int(long(i))).map(r -> r.rows(0).values(0))))
+  val threads = Vector.tabulate(
+    12,
+    i -> spawn(() -> db.execute(env, Int(long(i))).map(r -> r.rows(0).values(0))),
+  )
   var i = 0
   for t in threads
     assert(t.join() == Ok(Int(long(i))))
@@ -149,7 +168,7 @@ pool() -> Result[unit, TernError]
 
 @test("SQL text runs with parameters")
 sqlText() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("sql")
   defer s.stop()
   val c = s.connect()?
@@ -159,7 +178,7 @@ sqlText() -> Result[unit, TernError]
 
 @test("SQL text with no parameters runs without a describe")
 sqlNoParams() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("sql0")
   defer s.stop()
   val c = s.connect()?
@@ -168,7 +187,7 @@ sqlNoParams() -> Result[unit, TernError]
 
 @test("prepared SQL runs twice and closes")
 preparedSql() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("prep")
   defer s.stop()
   val c = s.connect()?
@@ -180,12 +199,15 @@ preparedSql() -> Result[unit, TernError]
 
 @test("parameter types come from Prepared.params: an int32 parameter refuses a value past int32")
 paramTypesFromPrepared() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("ptypes")
   defer s.stop()
   val c = s.connect()?
   val p = c.prepareSql("SELECT $1::int32 AS n, $2::text AS t")?
-  assert(p.paramTypes.map(t -> t.base) == [Scalar(KindInt32, []), Scalar(KindText, [])], s"${p.paramTypes}")
+  assert(
+    p.paramTypes.map(t -> t.base) == [Scalar(KindInt32, []), Scalar(KindText, [])],
+    s"${p.paramTypes}",
+  )
   assert(c.executePrepared(p, 7, "x")?.rows(0).get[long]("n")? == 7)
   c.executePrepared(p, long(3000000000), "x") match
     Err(e) -> assert(e.code == "C0005", s"$e")
@@ -196,7 +218,7 @@ paramTypesFromPrepared() -> Result[unit, TernError]
 
 @test("a Prepare of a tree envelope answers its parameter types too")
 treeParamsFromPrepared() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("tparams")
   defer s.stop()
   val c = s.connect()?
@@ -215,7 +237,7 @@ private sqlRefusal(c: Connection, text: string) -> string
 
 @test("SQL text with no statement is Q8015")
 sqlNoStatement() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("q8015")
   defer s.stop()
   val c = s.connect()?
@@ -225,7 +247,7 @@ sqlNoStatement() -> Result[unit, TernError]
 
 @test("SQL text with more than one statement is Q8016; one trailing semicolon is fine")
 sqlTwoStatements() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("q8016")
   defer s.stop()
   val c = s.connect()?
@@ -235,21 +257,37 @@ sqlTwoStatements() -> Result[unit, TernError]
 
 @test("transaction control over ExecuteSql is Q8017")
 sqlTransactionControl() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("q8017")
   defer s.stop()
   val c = s.connect()?
-  for text in ["BEGIN", "START TRANSACTION", "COMMIT", "ROLLBACK", "SAVEPOINT a", "RELEASE a", "ROLLBACK TO a"]
+  for text in [
+    "BEGIN",
+    "START TRANSACTION",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT a",
+    "RELEASE a",
+    "ROLLBACK TO a",
+  ]
     assert(sqlRefusal(c, text) == "Q8017", text)
   c.close()
 
-@test("below wire 1.2 the client refuses SQL text with C0010 before sending it, so the connection lives")
+@test(
+  "below wire 1.2 the client refuses SQL text with C0010 before sending it, so the connection lives"
+)
 sqlBelowOneTwo() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("old")
   defer s.stop()
   for minor in [long(0), long(1)]
-    val c = client.connect(TernConfig(socket = Some(s.socket), password = Some(TestPassword), wireVersions = [(1, minor)]))?
+    val c = client.connect(
+      TernConfig(
+        socket = Some(s.socket),
+        password = Some(TestPassword),
+        wireVersions = [(1, minor)],
+      )
+    )?
     assert(c.session.map(x -> x.wireMinor) == Some(minor))
     assert(codeOf(c.sql("SELECT 1::int64 AS n")) == "C0010")
     assert(codeOf(c.sql("SELECT $1::int64 AS n", 1)) == "C0010")
@@ -263,7 +301,7 @@ sqlBelowOneTwo() -> Result[unit, TernError]
 
 @test("SQL text with parameters inside an explicit transaction")
 sqlInTransaction() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("sqltx")
   defer s.stop()
   val c = s.connect()?
@@ -274,7 +312,7 @@ sqlInTransaction() -> Result[unit, TernError]
 
 @test("a prepared SQL handle whose table changes shape answers W2007")
 preparedShapeChange() -> Result[unit, TernError]
-  if !live() then return Ok(())
+  if not live() then return Ok(())
   val s = startServer("w2007")
   defer s.stop()
   val c = s.connect()?

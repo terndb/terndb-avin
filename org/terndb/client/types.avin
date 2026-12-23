@@ -71,7 +71,7 @@ private scalarArgs(kind: int) -> int = kind match
   7 | 73 -> 2
   74 -> 3
   64 | 65 | 66 | 67 | 68 | 69 | 70 | 71 | 72 | 81 | 82 -> 1
-  k if 0 <= k <= 15 || 21 <= k <= 31 || 78 <= k <= 80 -> 0
+  k if 0 <= k <= 15 or 21 <= k <= 31 or 78 <= k <= 80 -> 0
   _ -> -1
 
 impl TernType
@@ -151,7 +151,9 @@ object TernType
       19 -> ListType(decodeAt(p, depth + 1)?)
       20 ->
         val inner = decodeAt(p, depth + 1)?
-        if inner.isNullable then return Err(Protocol(canonical(input.code), "a nullable type around a nullable type"))
+        if inner.isNullable then return Err(
+          Protocol(canonical(input.code), "a nullable type around a nullable type")
+        )
         NullableType(inner)
       75 -> ArrayType(decodeAt(p, depth + 1)?, p.uvar()?)
       76 -> RangeType(decodeAt(p, depth + 1)?)

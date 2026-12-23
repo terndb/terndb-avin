@@ -4,46 +4,12 @@ module tests
 // every value refused with `C0005`.
 
 import avin.encoding.toHex
+
 import org.terndb.client.{
-  TernType,
-  TernValue,
-  TernError,
-  Scalar,
-  RecordType,
-  UnionType,
-  BagType,
-  ListType,
-  ArrayType,
-  RangeType,
-  MultirangeType,
-  NullableType,
-  NamedType,
-  Null,
-  Bool,
-  Int,
-  BigInteger,
-  Float,
-  Decimal,
-  Text,
-  Bytes,
-  DateValue,
-  TimeValue,
-  Timestamp,
-  Timestamptz,
-  TimeTz,
-  Interval,
-  IntervalYm,
-  IntervalDt,
-  Uuid,
-  Money,
-  Inet,
-  MacAddress,
-  Bits,
-  DecFloat,
-  Record,
-  Variant,
-  Relation,
-  Range,
+  TernType, TernValue, TernError, Scalar, RecordType, UnionType, BagType, ListType, ArrayType,
+  RangeType, MultirangeType, NullableType, NamedType, Null, Bool, Int, BigInteger, Float, Decimal,
+  Text, Bytes, DateValue, TimeValue, Timestamp, Timestamptz, TimeTz, Interval, IntervalYm,
+  IntervalDt, Uuid, Money, Inet, MacAddress, Bits, DecFloat, Record, Variant, Relation, Range,
   encodeParams
 }
 
@@ -67,7 +33,10 @@ noParams()
 
 @test("a block of three tuples is row-major")
 threeTuples()
-  val b = encodeParams([s(2), s(0)], [[Int(1), Bool(true)], [Int(2), Bool(false)], [Int(-1), Bool(true)]])
+  val b = encodeParams(
+    [s(2), s(0)],
+    [[Int(1), Bool(true)], [Int(2), Bool(false)], [Int(-1), Bool(true)]],
+  )
   assertEq(b.map(x -> toHex(x)).getOrElse("?"), "0300" + "0100000001" + "0200000000" + "ffffffff01")
 
 @test("a tuple of the wrong arity is C0005")
@@ -137,9 +106,15 @@ floats()
 
 @test("decimal(p <= 38): the unscaled int128, rounded to the scale; an Int is scaled up")
 decimalNarrow()
-  assertEq(one(s(7, [10, 2]), Decimal(BigDecimal(BigInt(-15), 1))), "6aff" + "ffffffffffffffffffffffffffff")
+  assertEq(
+    one(s(7, [10, 2]), Decimal(BigDecimal(BigInt(-15), 1))),
+    "6aff" + "ffffffffffffffffffffffffffff",
+  )
   assertEq(one(s(7, [10, 2]), Int(3)), "2c010000000000000000000000000000")
-  assertEq(one(s(7, [10, 0]), Decimal(BigDecimal(BigInt(0), 0))), "00000000000000000000000000000000")
+  assertEq(
+    one(s(7, [10, 0]), Decimal(BigDecimal(BigInt(0), 0))),
+    "00000000000000000000000000000000",
+  )
 
 @test("decimal(p > 38) and numeric go as their text")
 decimalWideParam()
@@ -185,17 +160,28 @@ intervals()
 
 @test("uuid is 16 octets; other lengths are refused")
 uuidParam()
-  assertEq(one(s(15), Uuid(bytesOf("00112233445566778899aabbccddeeff"))), "00112233445566778899aabbccddeeff")
+  assertEq(
+    one(s(15), Uuid(bytesOf("00112233445566778899aabbccddeeff"))),
+    "00112233445566778899aabbccddeeff",
+  )
   assertEq(refused(s(15), Uuid(bytesOf("0011"))), "C0005")
 
 @test("money")
 moneyParam()
   assertEq(one(s(30), Money(-150)), "6affffffffffffff")
 
-@test("inet and cidr: 18 octets, an IPv4 address in the first 4; bad families, lengths and prefixes refused")
+@test(
+  "inet and cidr: 18 octets, an IPv4 address in the first 4; bad families, lengths and prefixes refused"
+)
 inetParam()
-  assertEq(one(s(31), Inet(4, 24, bytesOf("c0a80001"))), "0418c0a80001" + "000000000000000000000000")
-  assertEq(one(s(78), Inet(6, 128, bytesOf("20010db8000000000000000000000001"))), "068020010db8000000000000000000000001")
+  assertEq(
+    one(s(31), Inet(4, 24, bytesOf("c0a80001"))),
+    "0418c0a80001" + "000000000000000000000000",
+  )
+  assertEq(
+    one(s(78), Inet(6, 128, bytesOf("20010db8000000000000000000000001"))),
+    "068020010db8000000000000000000000001",
+  )
   assertEq(refused(s(31), Inet(5, 0, bytesOf("00000000"))), "C0005")
   assertEq(refused(s(31), Inet(4, 0, bytesOf("000000"))), "C0005")
   assertEq(refused(s(31), Inet(4, 33, bytesOf("00000000"))), "C0005")
@@ -219,7 +205,10 @@ bitsParam()
 @test("decfloat(16) is 8 octets and decfloat(34) 16; other lengths are refused")
 decfloatParam()
   assertEq(one(s(68, [16]), DecFloat(bytesOf("0100000000000000"))), "0100000000000000")
-  assertEq(one(s(68, [34]), DecFloat(bytesOf("01000000000000000000000000000000"))), "01000000000000000000000000000000")
+  assertEq(
+    one(s(68, [34]), DecFloat(bytesOf("01000000000000000000000000000000"))),
+    "01000000000000000000000000000000",
+  )
   assertEq(refused(s(68, [16]), DecFloat(bytesOf("01000000000000000000000000000000"))), "C0005")
 
 @test("a nullable parameter: 00 for null, 01 then the value")
@@ -279,5 +268,8 @@ rangeRefused()
 multirangeParam()
   val t = MultirangeType(s(2))
   assertEq(one(t, Relation([])), "00")
-  assertEq(one(t, Relation([Range(0x06, Int(1), Int(2)), Range(0x10, Int(4), Null)])), "02" + "060100000002000000" + "1004000000")
+  assertEq(
+    one(t, Relation([Range(0x06, Int(1), Int(2)), Range(0x10, Int(4), Null)])),
+    "02" + "060100000002000000" + "1004000000",
+  )
   assertEq(refused(t, Relation([Int(1)])), "C0005")

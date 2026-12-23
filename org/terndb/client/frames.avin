@@ -63,10 +63,10 @@ class Decoder(val receivingServerTypes: bool = true)
       i += 1
 
   // Whether a fragmented message is open on some stream.
-  midMessage -> bool = !open.isEmpty
+  midMessage -> bool = not open.isEmpty
 
   // Whether octets of an incomplete frame are waiting.
-  midFrame -> bool = !pending.isEmpty
+  midFrame -> bool = not pending.isEmpty
 
   // The next whole frame, or `None` until enough octets have arrived.
   nextFrame() -> Result[Option[Frame], TernError]
@@ -79,9 +79,13 @@ class Decoder(val receivingServerTypes: bool = true)
     val stream = h.u64()?
     if reserved != 0 then return h.fail("a non-zero reserved field")
     if (flags & 0xfe) != 0 then return h.fail(s"flag bits $flags")
-    if !isKnownType(kind) then return h.fail(s"an unknown message type $kind")
-    if (kind >= 0x80) != receivingServerTypes then return h.fail(s"message type $kind in the wrong direction")
-    if length > maxFrame then return Err(Protocol("W1003", s"a frame of $length octets, over the limit of $maxFrame"))
+    if not isKnownType(kind) then return h.fail(s"an unknown message type $kind")
+    if (kind >= 0x80) != receivingServerTypes then return h.fail(
+      s"message type $kind in the wrong direction"
+    )
+    if length > maxFrame then return Err(
+      Protocol("W1003", s"a frame of $length octets, over the limit of $maxFrame")
+    )
     val total = 16 + int(length)
     if pending.length < total then return Ok(None)
     val payload = Buffer[byte]()
@@ -98,15 +102,22 @@ class Decoder(val receivingServerTypes: bool = true)
       val frame = nextFrame()? match
         Some(f) -> f
         None -> return Ok(None)
-      if frame.more && frame.payload.isEmpty then return Err(Protocol("W1007", "an empty frame with MORE set"))
+      if frame.more and frame.payload.isEmpty then return Err(
+        Protocol("W1007", "an empty frame with MORE set")
+      )
       open.get(frame.stream) match
         Some((kind, so_far)) ->
           if kind != frame.kind then return Err(
-            Protocol("W1007", s"a frame of type ${frame.kind} inside a message of type $kind on stream ${frame.stream}")
+            Protocol(
+              "W1007",
+              s"a frame of type ${frame.kind} inside a message of type $kind on stream ${frame.stream}",
+            )
           )
           so_far.addAll(frame.payload)
-          if maxMessage > 0 && long(so_far.length) > maxMessage then return Err(Protocol("W1003", "a message over the limit"))
-          if !frame.more
+          if maxMessage > 0 and long(so_far.length) > maxMessage then return Err(
+            Protocol("W1003", "a message over the limit")
+          )
+          if not frame.more
             open.remove(frame.stream)
             return Ok(Some(Envelope(kind, frame.stream, so_far.toArray())))
         None ->
@@ -121,5 +132,7 @@ class Decoder(val receivingServerTypes: bool = true)
   // the frames of a message `W1007`; `None` where it ended cleanly.
   endedNow() -> Option[TernError] =
     if midFrame then Some(Protocol("W1001", "the connection ended inside a frame"))
-    elif midMessage then Some(Protocol("W1007", "the connection ended between the frames of a message"))
+    elif midMessage then Some(
+      Protocol("W1007", "the connection ended between the frames of a message")
+    )
     else None

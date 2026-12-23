@@ -3,7 +3,9 @@ module tests
 // Frames and reassembly (§1.3, §1.4): a message whose octets arrive split at every offset, the
 // maximum frame size and one octet over it, the message limit, and a connection that ends mid-way.
 
-import org.terndb.client.{Decoder, Envelope, Frame, TernError, framesOf, TypeBatch, TypePong, TypeComplete}
+import org.terndb.client.{
+  Decoder, Envelope, Frame, TernError, framesOf, TypeBatch, TypePong, TypeComplete
+}
 
 // A payload of `n` octets, each its index's low byte.
 private payloadOf(n: int) -> Array[byte] = Array.tabulate[byte](n, i -> byte(i & 0xff))
@@ -14,7 +16,11 @@ private wire(kind: int, stream: long, payload: Array[byte], maxFrame: long) -> A
   for f in framesOf(kind, stream, payload, maxFrame) do out.addAll(f.encode().toVector)
   out.toArray()
 
-private slice(a: Array[byte], from: int, until: int) -> Array[byte] = Array.tabulate[byte](until - from, i -> a(from + i))
+private slice(
+    a: Array[byte],
+    from: int,
+    until: int,
+) -> Array[byte] = Array.tabulate[byte](until - from, i -> a(from + i))
 
 // Every message `d` yields now.
 private drain(d: Decoder) -> Result[Vector[Envelope], TernError]
@@ -42,8 +48,12 @@ splitEveryOffset()
     assertEq(all(0).kind, TypeBatch)
     assertEq(all(0).stream, long(7))
     assertEqAt(all(0).payload.toVector, payload.toVector, s"cut $cut")
-    assert(!d.midFrame && !d.midMessage, s"cut $cut: octets left over")
-    if cut < octets.length then assertEqAt(first.length, 0, s"cut $cut: a message before its last octet")
+    assert(not d.midFrame and not d.midMessage, s"cut $cut: octets left over")
+    if cut < octets.length then assertEqAt(
+      first.length,
+      0,
+      s"cut $cut: a message before its last octet",
+    )
     cut += 1
 
 @test("a message fed one octet at a time appears exactly when its last octet arrives")
@@ -57,7 +67,7 @@ oneOctetAtATime()
     val got = drain(d).getOrElse(fail(s"octet $i: refused"))
     if i < octets.length - 1
       assertEqAt(got.length, 0, s"octet $i")
-      assert(d.midFrame || d.midMessage, s"octet $i: nothing pending")
+      assert(d.midFrame or d.midMessage, s"octet $i: nothing pending")
     else
       assertEq(got.length, 1)
       assertEq(got(0).payload.toVector, payload.toVector)
@@ -65,7 +75,12 @@ oneOctetAtATime()
 
 @test("two messages in one piece both come out, in order")
 twoInOnePiece()
-  val octets = wire(TypePong, 0, payloadOf(0), 16).toVector ++ wire(TypeComplete, 5, payloadOf(3), 16).toVector
+  val octets = wire(TypePong, 0, payloadOf(0), 16).toVector ++ wire(
+    TypeComplete,
+    5,
+    payloadOf(3),
+    16,
+  ).toVector
   val d = Decoder()
   d.feed(octets.toArray())
   val got = drain(d).getOrElse(fail("refused"))
@@ -78,7 +93,7 @@ twoInOnePiece()
 emptyPayload()
   val frames = framesOf(TypePong, 0, payloadOf(0), 16)
   assertEq(frames.length, 1)
-  assert(!frames(0).more)
+  assert(not frames(0).more)
   val d = Decoder()
   d.feed(wire(TypePong, 0, payloadOf(0), 16))
   assertEq(drain(d).getOrElse(fail("refused")).length, 1)
@@ -88,7 +103,7 @@ framesOfBoundary()
   assertEq(framesOf(TypeBatch, 1, payloadOf(16), 16).length, 1)
   val two = framesOf(TypeBatch, 1, payloadOf(17), 16)
   assertEq(two.length, 2)
-  assert(two(0).more && !two(1).more)
+  assert(two(0).more and not two(1).more)
   assertEq(two(1).payload.length, 1)
 
 @test("a frame of exactly max_frame_size is taken")
@@ -151,7 +166,9 @@ emptyMore()
   d.feed(Frame(TypeBatch, true, 1, Vector.empty[byte]()).encode())
   assertEq(codeOf(drain(d)), "W1007")
 
-@test("a connection that ends inside a header or a payload is W1001, between frames of a message W1007")
+@test(
+  "a connection that ends inside a header or a payload is W1001, between frames of a message W1007"
+)
 endedNow()
   val octets = wire(TypeBatch, 1, payloadOf(20), 8)
   for cut in [1, 15, 16, 17, 23]

@@ -10,7 +10,7 @@ The module is **`org.terndb.client`**. Depend on it in `avin.hocon`:
 
 ```hocon
 dependencies {
-  terndb { git = "github.com/terndb/terndb-avin", version = "0.0.1" }
+  terndb { git = "github.com/terndb/terndb-avin", version = "0.0.2" }
 }
 ```
 

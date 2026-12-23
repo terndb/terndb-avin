@@ -5,29 +5,9 @@ module tests
 // columns, and one refused batch per rule of §6.4.2.
 
 import org.terndb.client.{
-  Out,
-  resultColumns,
-  decodeBatch,
-  TernType,
-  TernValue,
-  Scalar,
-  UnionType,
-  ListType,
-  BagType,
-  RangeType,
-  Record,
-  Relation,
-  Variant,
-  Range,
-  Text,
-  Int,
-  Bool,
-  BigInteger,
-  Decimal,
-  Null,
-  KindBool,
-  KindInt128,
-  KindDecimal
+  Out, resultColumns, decodeBatch, TernType, TernValue, Scalar, UnionType, ListType, BagType,
+  RangeType, Record, Relation, Variant, Range, Text, Int, Bool, BigInteger, Decimal, Null, KindBool,
+  KindInt128, KindDecimal
 }
 
 private ok(element: TernType, payload: Array[byte]) -> Vector[TernValue] =
@@ -35,7 +15,10 @@ private ok(element: TernType, payload: Array[byte]) -> Vector[TernValue] =
     Ok(rows) -> rows
     Err(e) -> fail(s"refused: $e")
 
-private refusedWith(element: TernType, payload: Array[byte]) -> string = codeOf(rowsOf(element, payload))
+private refusedWith(
+    element: TernType,
+    payload: Array[byte],
+) -> string = codeOf(rowsOf(element, payload))
 
 // --- One row ---
 
@@ -59,23 +42,35 @@ oneEmptyText()
 @test("the tuple number is carried")
 tupleNumber()
   val root = resultColumns(BagType(UserT)).getOrElse(fail("no tree"))
-  val d = decodeBatch(root, batch([(1, 0), (1, 0), (1, 0)], [u64s([1]), u32s([0, 1]), utf8("a")], 300))
+  val d = decodeBatch(
+    root,
+    batch([(1, 0), (1, 0), (1, 0)], [u64s([1]), u32s([0, 1]), utf8("a")], 300),
+  )
   assertEq(d.map(b -> b.tuple).getOrElse(-1), long(300))
 
 // --- §6.5: placeholders under a null record (V17's shape) ---
 
 private val UT: TernType = UnionType([("a", rec([])), ("b", rec([("x", Int16T)]))])
-private val V17T: TernType = rec([("r", opt(rec([("a", Int64T), ("s", TextT), ("l", ListType(rec([("v", Int32T)]))), ("u", UT)])))])
 
-private val V17Row1: TernValue = Record([(
-  "r",
-  Record([
-    ("a", Int(5)),
-    ("s", Text("hi")),
-    ("l", Relation([Record([("v", Int(7))])])),
-    ("u", Variant("b", 1, Record([("x", Int(3))])))
-  ])
-)])
+private val V17T: TernType = rec(
+  [("r", opt(rec([("a", Int64T), ("s", TextT), ("l", ListType(rec([("v", Int32T)]))), ("u", UT)])))]
+)
+
+private val V17Row1: TernValue = Record(
+  [
+    (
+      "r",
+      Record(
+        [
+          ("a", Int(5)),
+          ("s", Text("hi")),
+          ("l", Relation([Record([("v", Int(7))])])),
+          ("u", Variant("b", 1, Record([("x", Int(3))]))),
+        ]
+      ),
+    ),
+  ]
+)
 
 // Row 0's `r` is null, row 1's is whole; `parts` overrides the buffers of the canonical layout.
 private v17(
@@ -87,13 +82,35 @@ private v17(
     disc: Vector[int] = [0, 1],
     uOffsets: Vector[int] = [0, 0],
     aCount: int = 1,
-    x: Vector[int] = [3]
+    x: Vector[int] = [3],
 ) -> Array[byte]
   val o = Out()
   for n in v do o.u32(n)
   batch(
-    [(2, 0), (2, 1), (2, 0), (2, 0), (2, 0), (v.length, 0), (v.length, 0), (2, 0), (aCount, 0), (x.length, 0), (x.length, 0)],
-    [validity([false, true]), u64s(a), u32s(sOffsets), utf8(sData), u32s(lOffsets), o.toArray().toVector, u8s(disc), u32s(uOffsets), u16s(x)]
+    [
+      (2, 0),
+      (2, 1),
+      (2, 0),
+      (2, 0),
+      (2, 0),
+      (v.length, 0),
+      (v.length, 0),
+      (2, 0),
+      (aCount, 0),
+      (x.length, 0),
+      (x.length, 0),
+    ],
+    [
+      validity([false, true]),
+      u64s(a),
+      u32s(sOffsets),
+      utf8(sData),
+      u32s(lOffsets),
+      o.toArray().toVector,
+      u8s(disc),
+      u32s(uOffsets),
+      u16s(x),
+    ],
   )
 
 @test("V17: a null record's fixed, text, list and union fields hold their placeholders")
@@ -114,7 +131,10 @@ placeholderList()
 
 @test("V17: a union slot under a null record with a discriminant other than 0 is W1008")
 placeholderUnion()
-  assertEq(refusedWith(V17T, v17(disc = [1, 1], uOffsets = [0, 1], aCount = 0, x = [0, 3])), "W1008")
+  assertEq(
+    refusedWith(V17T, v17(disc = [1, 1], uOffsets = [0, 1], aCount = 0, x = [0, 3])),
+    "W1008",
+  )
 
 @test("V17: a union slot under a null record occupying no child slot is W1008")
 placeholderUnionNoSlot()
@@ -123,62 +143,114 @@ placeholderUnionNoSlot()
 @test("V17: the placeholder's variant-0 slot must itself hold placeholders")
 placeholderUnionChild()
   val t = rec([("r", opt(rec([("u", UnionType([("a", rec([("y", Int16T)])), ("b", rec([]))]))])))])
-  assertEq(ok(t, batch([(1, 0), (1, 1), (1, 0), (1, 0), (1, 0), (0, 0)], [validity([false]), u8s([0]), u32s([0]), u16s([0])])), [Record([("r", Null)])])
-  assertEq(refusedWith(t, batch([(1, 0), (1, 1), (1, 0), (1, 0), (1, 0), (0, 0)], [validity([false]), u8s([0]), u32s([0]), u16s([4])])), "W1008")
+  assertEq(
+    ok(
+      t,
+      batch(
+        [(1, 0), (1, 1), (1, 0), (1, 0), (1, 0), (0, 0)],
+        [validity([false]), u8s([0]), u32s([0]), u16s([0])],
+      ),
+    ),
+    [Record([("r", Null)])],
+  )
+  assertEq(
+    refusedWith(
+      t,
+      batch(
+        [(1, 0), (1, 1), (1, 0), (1, 0), (1, 0), (0, 0)],
+        [validity([false]), u8s([0]), u32s([0]), u16s([4])],
+      ),
+    ),
+    "W1008",
+  )
 
 private val NestedNullT: TernType = rec([("r", opt(rec([("a", opt(Int64T))])))])
 
 @test("rule 6.5.1: a nullable slot under a null record that is itself null is taken")
 underNullIsNull()
-  val rows = ok(NestedNullT, batch([(1, 0), (1, 1), (1, 1)], [validity([false]), validity([false]), u64s([0])]))
+  val rows = ok(
+    NestedNullT,
+    batch([(1, 0), (1, 1), (1, 1)], [validity([false]), validity([false]), u64s([0])]),
+  )
   assertEq(rows, [Record([("r", Null)])])
 
 @test("rule 6.5.1: a nullable slot under a null record that is valid is W1008")
 underNullValid()
-  assertEq(refusedWith(NestedNullT, batch([(1, 0), (1, 1), (1, 0)], [validity([false]), NoBytes, u64s([0])])), "W1008")
+  assertEq(
+    refusedWith(
+      NestedNullT,
+      batch([(1, 0), (1, 1), (1, 0)], [validity([false]), NoBytes, u64s([0])]),
+    ),
+    "W1008",
+  )
 
 @test("rule 6.5.1: two levels down, under a null grandparent, a nullable slot is null too")
 underNullGrandparent()
   val t = rec([("r", opt(rec([("q", rec([("a", opt(TextT))]))])))])
-  val good = batch([(2, 0), (2, 1), (2, 0), (2, 1)], [validity([false, true]), validity([false, true]), u32s([0, 0, 1]), utf8("z")])
+  val good = batch(
+    [(2, 0), (2, 1), (2, 0), (2, 1)],
+    [validity([false, true]), validity([false, true]), u32s([0, 0, 1]), utf8("z")],
+  )
   assertEq(ok(t, good)(1), Record([("r", Record([("q", Record([("a", Text("z"))]))]))]))
-  val bad = batch([(2, 0), (2, 1), (2, 0), (2, 0)], [validity([false, true]), NoBytes, u32s([0, 0, 1]), utf8("z")])
+  val bad = batch(
+    [(2, 0), (2, 1), (2, 0), (2, 0)],
+    [validity([false, true]), NoBytes, u32s([0, 0, 1]), utf8("z")],
+  )
   assertEq(refusedWith(t, bad), "W1008")
 
 @test("rule 6.5.1: a nullable union under a null record is null and occupies no child slot")
 underNullNullableUnion()
   val t = rec([("r", opt(rec([("u", opt(UT))])))])
-  val good = batch([(1, 0), (1, 1), (1, 1), (0, 0), (0, 0), (0, 0)], [validity([false]), validity([false]), u8s([0]), u32s([0]), NoBytes])
+  val good = batch(
+    [(1, 0), (1, 1), (1, 1), (0, 0), (0, 0), (0, 0)],
+    [validity([false]), validity([false]), u8s([0]), u32s([0]), NoBytes],
+  )
   assertEq(ok(t, good), [Record([("r", Null)])])
-  val bad = batch([(1, 0), (1, 1), (1, 0), (1, 0), (0, 0), (0, 0)], [validity([false]), NoBytes, u8s([0]), u32s([0]), NoBytes])
+  val bad = batch(
+    [(1, 0), (1, 1), (1, 0), (1, 0), (0, 0), (0, 0)],
+    [validity([false]), NoBytes, u8s([0]), u32s([0]), NoBytes],
+  )
   assertEq(refusedWith(t, bad), "W1008")
 
-@test("a relation's elements under a live slot are not placeholders: a null record above an empty list is fine")
+@test(
+  "a relation's elements under a live slot are not placeholders: a null record above an empty list is fine"
+)
 relationResetsUnder()
   val t = rec([("l", ListType(opt(Int64T)))])
-  val rows = ok(t, batch([(1, 0), (1, 0), (2, 1)], [u32s([0, 2]), validity([true, false]), u64s([4, 0])]))
+  val rows = ok(
+    t,
+    batch([(1, 0), (1, 0), (2, 1)], [u32s([0, 2]), validity([true, false]), u64s([4, 0])]),
+  )
   assertEq(rows, [Record([("l", Relation([Int(4), Null]))])])
 
 // --- V18: a nullable union ---
 
-private val V18T: TernType = rec([("u", opt(UnionType([("a", rec([("x", Int32T)])), ("b", rec([]))])))])
+private val V18T: TernType = rec(
+  [("u", opt(UnionType([("a", rec([("x", Int32T)])), ("b", rec([]))])))]
+)
 
-private v18(disc: Vector[int] = [0, 0, 0, 0, 1], offsets: Vector[int] = [0, 0, 1, 1, 0]) -> Array[byte]
+private v18(
+    disc: Vector[int] = [0, 0, 0, 0, 1],
+    offsets: Vector[int] = [0, 0, 1, 1, 0],
+) -> Array[byte]
   val o = Out().u32(1).u32(2)
   batch(
     [(5, 0), (5, 2), (2, 0), (2, 0), (1, 0)],
-    [validity([false, true, false, true, true]), u8s(disc), u32s(offsets), o.toArray().toVector]
+    [validity([false, true, false, true, true]), u8s(disc), u32s(offsets), o.toArray().toVector],
   )
 
 @test("V18: null, a, null, a, b decode, the null slots occupying no child slot")
 nullUnion()
-  assertEq(ok(V18T, v18()), [
-    Record([("u", Null)]),
-    Record([("u", Variant("a", 0, Record([("x", Int(1))])))]),
-    Record([("u", Null)]),
-    Record([("u", Variant("a", 0, Record([("x", Int(2))])))]),
-    Record([("u", Variant("b", 1, Record([])))])
-  ])
+  assertEq(
+    ok(V18T, v18()),
+    [
+      Record([("u", Null)]),
+      Record([("u", Variant("a", 0, Record([("x", Int(1))])))]),
+      Record([("u", Null)]),
+      Record([("u", Variant("a", 0, Record([("x", Int(2))])))]),
+      Record([("u", Variant("b", 1, Record([])))]),
+    ],
+  )
 
 @test("V18: a null union slot with a discriminant other than 0 is W1008")
 nullUnionDisc()
@@ -219,16 +291,34 @@ private wideNodes(k: int, counts: Vector[(int, int)]) -> Vector[(int, int)]
 @test("V25: a union of 257 variants takes 2-octet little-endian discriminants")
 union257()
   val t = wideUnion(257)
-  val rows = ok(t, batch(wideNodes(257, [(256, 1), (1, 1)]), [u16s([256, 1]), u32s([0, 0]), u16s([5])]))
-  assertEq(rows, [Record([("u", Variant("v256", 256, Record([("x", Int(5))])))]), Record([("u", Variant("v1", 1, Record([])))])])
+  val rows = ok(
+    t,
+    batch(wideNodes(257, [(256, 1), (1, 1)]), [u16s([256, 1]), u32s([0, 0]), u16s([5])]),
+  )
+  assertEq(
+    rows,
+    [
+      Record([("u", Variant("v256", 256, Record([("x", Int(5))])))]),
+      Record([("u", Variant("v1", 1, Record([])))]),
+    ],
+  )
 
 @test("V25: 257 variants with 1-octet discriminants is W1008")
 union257Narrow()
-  assertEq(refusedWith(wideUnion(257), batch(wideNodes(257, [(1, 2)]), [u8s([1, 1]), u32s([0, 1]), NoBytes])), "W1008")
+  assertEq(
+    refusedWith(
+      wideUnion(257),
+      batch(wideNodes(257, [(1, 2)]), [u8s([1, 1]), u32s([0, 1]), NoBytes]),
+    ),
+    "W1008",
+  )
 
 @test("a union of 256 variants still takes 1-octet discriminants")
 union256()
-  val rows = ok(wideUnion(256), batch(wideNodes(256, [(255, 1), (0, 1)]), [u8s([255, 0]), u32s([0, 0]), u16s([9])]))
+  val rows = ok(
+    wideUnion(256),
+    batch(wideNodes(256, [(255, 1), (0, 1)]), [u8s([255, 0]), u32s([0, 0]), u16s([9])]),
+  )
   assertEq(rows(0), Record([("u", Variant("v255", 255, Record([("x", Int(9))])))]))
   assertEq(rows(1), Record([("u", Variant("v0", 0, Record([])))]))
 
@@ -237,7 +327,13 @@ union256()
 @test("V20: a row whose nested relations are all empty, with a {} record")
 emptyNested()
   val t = rec([("l", ListType(Int64T)), ("e", rec([])), ("m", BagType(rec([("t", TextT)])))])
-  val rows = ok(t, batch([(1, 0), (1, 0), (0, 0), (1, 0), (1, 0), (0, 0), (0, 0)], [u32s([0, 0]), NoBytes, u32s([0, 0]), u32s([0]), NoBytes]))
+  val rows = ok(
+    t,
+    batch(
+      [(1, 0), (1, 0), (0, 0), (1, 0), (1, 0), (0, 0), (0, 0)],
+      [u32s([0, 0]), NoBytes, u32s([0, 0]), u32s([0]), NoBytes],
+    ),
+  )
   assertEq(rows, [Record([("l", Relation([])), ("e", Record([])), ("m", Relation([]))])])
 
 @test("a bag of {} records: rows with no buffers at all")
@@ -295,26 +391,42 @@ private val two64: BigInt = BigInt(4294967296) * BigInt(4294967296)
 int128Column()
   val t = rec([("i", Scalar(KindInt128, [])), ("n", opt(Scalar(KindInt128, [])))])
   val min = -(two64 * two64 / BigInt(2))
-  val rows = ok(t, batch(
-    [(3, 0), (3, 0), (3, 1)],
-    [u64s([0, long.MinValue, -1, long.MaxValue, -1, -1]), validity([false, true, true]), u64s([0, 0, 1, 0, -1, -1])]
-  ))
-  assertEq(rows, [
-    Record([("i", BigInteger(min)), ("n", Null)]),
-    Record([("i", BigInteger(-min - BigInt(1))), ("n", BigInteger(BigInt(1)))]),
-    Record([("i", BigInteger(BigInt(-1))), ("n", BigInteger(BigInt(-1)))])
-  ])
+  val rows = ok(
+    t,
+    batch(
+      [(3, 0), (3, 0), (3, 1)],
+      [
+        u64s([0, long.MinValue, -1, long.MaxValue, -1, -1]),
+        validity([false, true, true]),
+        u64s([0, 0, 1, 0, -1, -1]),
+      ],
+    ),
+  )
+  assertEq(
+    rows,
+    [
+      Record([("i", BigInteger(min)), ("n", Null)]),
+      Record([("i", BigInteger(-min - BigInt(1))), ("n", BigInteger(BigInt(1)))]),
+      Record([("i", BigInteger(BigInt(-1))), ("n", BigInteger(BigInt(-1)))]),
+    ],
+  )
 
 @test("decimal(38, 10) columns: negative, positive, zero and the largest unscaled value")
 decimalColumn()
   val t = rec([("d", Scalar(KindDecimal, [38, 10]))])
-  val rows = ok(t, batch([(4, 0), (4, 0)], [u64s([-15000000000, -1, 123456789012345, 0, 0, 0, -1, long.MaxValue])]))
-  assertEq(rows, [
-    Record([("d", Decimal(BigDecimal(BigInt(-15000000000), 10)))]),
-    Record([("d", Decimal(BigDecimal(BigInt(123456789012345), 10)))]),
-    Record([("d", Decimal(BigDecimal(BigInt(0), 10)))]),
-    Record([("d", Decimal(BigDecimal(two64 * two64 / BigInt(2) - BigInt(1), 10)))])
-  ])
+  val rows = ok(
+    t,
+    batch([(4, 0), (4, 0)], [u64s([-15000000000, -1, 123456789012345, 0, 0, 0, -1, long.MaxValue])]),
+  )
+  assertEq(
+    rows,
+    [
+      Record([("d", Decimal(BigDecimal(BigInt(-15000000000), 10)))]),
+      Record([("d", Decimal(BigDecimal(BigInt(123456789012345), 10)))]),
+      Record([("d", Decimal(BigDecimal(BigInt(0), 10)))]),
+      Record([("d", Decimal(BigDecimal(two64 * two64 / BigInt(2) - BigInt(1), 10)))]),
+    ],
+  )
 
 @test("decimal(39, 0) is varbin text")
 decimalWide()
@@ -329,20 +441,35 @@ rangeColumn()
   for n in [1, 0, 0] do o.u32(long(n))
   val u = Out()
   for n in [5, 3, 0] do u.u32(long(n))
-  val rows = ok(t, batch(
-    [(3, 0), (3, 0), (3, 0), (3, 2), (3, 1)],
-    [u8s([0x02, 0x0c, 0x01]), validity([true, false, false]), o.toArray().toVector, validity([true, true, false]), u.toArray().toVector]
-  ))
-  assertEq(rows, [
-    Record([("r", Range(2, Int(1), Int(5)))]),
-    Record([("r", Range(12, Null, Int(3)))]),
-    Record([("r", Range(1, Null, Null))])
-  ])
+  val rows = ok(
+    t,
+    batch(
+      [(3, 0), (3, 0), (3, 0), (3, 2), (3, 1)],
+      [
+        u8s([0x02, 0x0c, 0x01]),
+        validity([true, false, false]),
+        o.toArray().toVector,
+        validity([true, true, false]),
+        u.toArray().toVector,
+      ],
+    ),
+  )
+  assertEq(
+    rows,
+    [
+      Record([("r", Range(2, Int(1), Int(5)))]),
+      Record([("r", Range(12, Null, Int(3)))]),
+      Record([("r", Range(1, Null, Null))]),
+    ],
+  )
 
 @test("bool slots are 0 or 1; any other octet is W1008")
 boolCanonical()
   val t = rec([("b", Scalar(KindBool, []))])
-  assertEq(ok(t, batch([(2, 0), (2, 0)], [u8s([0, 1])])), [Record([("b", Bool(false))]), Record([("b", Bool(true))])])
+  assertEq(
+    ok(t, batch([(2, 0), (2, 0)], [u8s([0, 1])])),
+    [Record([("b", Bool(false))]), Record([("b", Bool(true))])],
+  )
   assertEq(refusedWith(t, batch([(2, 0), (2, 0)], [u8s([0, 2])])), "W1008")
 
 // --- V21: one refused batch per rule of §6.4.2 ---
@@ -378,27 +505,54 @@ offsetsStart()
 
 @test("V21: invalid UTF-8 in a text slot is W1008")
 badUtf8()
-  assertEq(refusedWith(TextRow, batch([(2, 0), (2, 0)], [u32s([0, 1, 3]), u8s([0x61, 0xc3, 0x28])])), "W1008")
+  assertEq(
+    refusedWith(TextRow, batch([(2, 0), (2, 0)], [u32s([0, 1, 3]), u8s([0x61, 0xc3, 0x28])])),
+    "W1008",
+  )
 
 @test("V21: a validity buffer present with null_count 0 is W1008")
 validityWithNoNulls()
-  assertEq(refusedWith(OptText, batch([(2, 0), (2, 0)], [validity([true, true]), u32s([0, 1, 3]), utf8("abc")])), "W1008")
+  assertEq(
+    refusedWith(
+      OptText,
+      batch([(2, 0), (2, 0)], [validity([true, true]), u32s([0, 1, 3]), utf8("abc")]),
+    ),
+    "W1008",
+  )
 
 @test("a validity buffer missing with null_count above 0 is W1008")
 validityMissing()
-  assertEq(refusedWith(OptText, batch([(2, 0), (2, 1)], [NoBytes, u32s([0, 0, 2]), utf8("bc")])), "W1008")
+  assertEq(
+    refusedWith(OptText, batch([(2, 0), (2, 1)], [NoBytes, u32s([0, 0, 2]), utf8("bc")])),
+    "W1008",
+  )
 
 @test("a null_count that disagrees with the validity bits is W1008")
 nullCountMismatch()
-  assertEq(refusedWith(OptText, batch([(2, 0), (2, 2)], [validity([false, true]), u32s([0, 0, 2]), utf8("bc")])), "W1008")
+  assertEq(
+    refusedWith(
+      OptText,
+      batch([(2, 0), (2, 2)], [validity([false, true]), u32s([0, 0, 2]), utf8("bc")]),
+    ),
+    "W1008",
+  )
 
 @test("unused validity bits set are W1008")
 unusedValidityBits()
-  assertEq(refusedWith(OptText, batch([(2, 0), (2, 1)], [u8s([0x06]), u32s([0, 0, 2]), utf8("bc")])), "W1008")
+  assertEq(
+    refusedWith(OptText, batch([(2, 0), (2, 1)], [u8s([0x06]), u32s([0, 0, 2]), utf8("bc")])),
+    "W1008",
+  )
 
 @test("a null text slot that is not empty is W1008")
 nullTextNotEmpty()
-  assertEq(refusedWith(OptText, batch([(2, 0), (2, 1)], [validity([false, true]), u32s([0, 1, 3]), utf8("abc")])), "W1008")
+  assertEq(
+    refusedWith(
+      OptText,
+      batch([(2, 0), (2, 1)], [validity([false, true]), u32s([0, 1, 3]), utf8("abc")]),
+    ),
+    "W1008",
+  )
 
 @test("a null in a non-nullable column is W1008")
 nullInNonNullable()

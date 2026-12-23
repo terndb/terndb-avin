@@ -30,7 +30,9 @@ uvarSmall()
   assertEq(uvarHex(1), "01")
   assertEq(readUvar("00"), Ok(long(0)))
 
-@test("uvar: at every length boundary 2^(7k) - 1 takes k octets and 2^(7k) takes k + 1, and both read back")
+@test(
+  "uvar: at every length boundary 2^(7k) - 1 takes k octets and 2^(7k) takes k + 1, and both read back"
+)
 uvarBoundaries()
   var k = 1
   while k <= 8
@@ -84,7 +86,9 @@ svarZigzag()
   assertEq(svarHex(-2), "03")
   assertEq(svarHex(2), "04")
 
-@test("svar: at every length boundary the largest and smallest of k octets and their neighbours read back")
+@test(
+  "svar: at every length boundary the largest and smallest of k octets and their neighbours read back"
+)
 svarBoundaries()
   var k = 1
   while k <= 9

@@ -19,7 +19,7 @@ data ErrorEntry(
     message: string,
     path: string,
     details: Vector[(string, string)],
-    span: Option[(long, long)]
+    span: Option[(long, long)],
 )
 
 // The server's `Error` message (§8.1): `entries(0)` is the primary error.
@@ -28,7 +28,7 @@ data ServerError(
     retryable: bool,
     txnState: TxnState,
     txid: Option[long],
-    tuple: Option[long]
+    tuple: Option[long],
 )
 
 impl ServerError

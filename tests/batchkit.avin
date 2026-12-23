@@ -4,20 +4,8 @@ module tests
 // shapes the golden vectors do not yet carry.
 
 import org.terndb.client.{
-  Out,
-  TernError,
-  TernType,
-  TernValue,
-  BagType,
-  Scalar,
-  RecordType,
-  NullableType,
-  resultColumns,
-  decodeBatch,
-  KindInt16,
-  KindInt32,
-  KindInt64,
-  KindText
+  Out, TernError, TernType, TernValue, BagType, Scalar, RecordType, NullableType, resultColumns,
+  decodeBatch, KindInt16, KindInt32, KindInt64, KindText
 }
 
 val Int16T: TernType = Scalar(KindInt16, [])
@@ -28,7 +16,7 @@ val TextT: TernType = Scalar(KindText, [])
 val NoBytes: Vector[byte] = Vector.empty[byte]()
 
 private pad8(o: Out)
-  while o.length % 8 != 0
+  while o.length rem 8 != 0
     o.u8(0)
 
 // A batch payload: each node's (length, null_count) in pre-order, then each buffer's octets.
@@ -74,7 +62,7 @@ validity(valid: Vector[bool]) -> Vector[byte]
   val out = Array.fill[byte]((valid.length + 7) / 8, byte(0))
   var i = 0
   while i < valid.length
-    if valid(i) then out(i / 8) = byte(int(out(i / 8)) | (1 << (i % 8)))
+    if valid(i) then out(i / 8) = byte(int(out(i / 8)) | (1 << (i rem 8)))
     i += 1
   out.toVector
 

@@ -40,7 +40,7 @@ startServer(name: string) -> Server
     fail("the server does not start")
   )
   var tries = 0
-  while tries < 200 && !fs.exists(socket)
+  while tries < 200 and not fs.exists(socket)
     sleep(millis(25))
     tries += 1
   Server(child, socket)
@@ -49,7 +49,11 @@ startServer(name: string) -> Server
 node(kind: int, payload: Out) -> Out = Out().uvar(long(kind)).bin(payload.toArray())
 
 // The envelope of `Query(Values("v", columns, rows))` declaring `params`.
-valuesEnvelope(params: Vector[TernType], columns: Vector[(string, TernType)], rows: Vector[Vector[Out]]) -> Vector[byte]
+valuesEnvelope(
+    params: Vector[TernType],
+    columns: Vector[(string, TernType)],
+    rows: Vector[Vector[Out]],
+) -> Vector[byte]
   val values = Out().str("v").uvar(long(columns.length))
   for (name, t) in columns
     values.str(name)
@@ -82,7 +86,9 @@ hexOf(o: Out) -> string = toHex(o.toArray().toVector)
 
 // Hex, whitespace ignored, as octets.
 unhex(text: string) -> Array[byte] =
-  fromHex(text.replace(" ", "").replace("\n", "")).getOrElse(fail(s"not hexadecimal: $text")).toArray()
+  fromHex(
+    text.replace(" ", "").replace("\n", "")
+  ).getOrElse(fail(s"not hexadecimal: $text")).toArray()
 
 // The prelude's `assertEq`, naming the case that failed.
 assertEqAt[T: Eq & Debug](actual: T, expected: T, where: string)
