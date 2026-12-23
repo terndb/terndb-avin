@@ -36,9 +36,15 @@ startServer(name: string) -> Server
   serial += 1
   val socket = s"$dir/t-$name-$serial.sock"
   _ = fs.remove(socket)
-  val child = Command(bin, "serve", "--socket", socket).withEnv("TERNDB_PASSWORD", TestPassword).toFile("/dev/null").start().getOrElse(
-    fail("the server does not start")
-  )
+  val child = Command(
+    bin,
+    "serve",
+    "--socket",
+    socket,
+  ).withEnv(
+    "TERNDB_PASSWORD",
+    TestPassword,
+  ).toFile("/dev/null").start().getOrElse(fail("the server does not start"))
   var tries = 0
   while tries < 200 and not fs.exists(socket)
     sleep(millis(25))
@@ -57,18 +63,42 @@ startTlsServer(name: string, port: int) -> (Server, string)
   val key = s"$dir/t-$name-$serial.key"
   _ = fs.remove(socket)
   val made = Command(
-    "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-    "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost", "-addext",
+    "openssl",
+    "req",
+    "-x509",
+    "-newkey",
+    "ec",
+    "-pkeyopt",
+    "ec_paramgen_curve:prime256v1",
+    "-nodes",
+    "-keyout",
+    key,
+    "-out",
+    cert,
+    "-days",
+    "1",
+    "-subj",
+    "/CN=localhost",
+    "-addext",
     "subjectAltName=DNS:localhost",
   ).toFile("/dev/null").run()
   if not (made is Ok(_)) then fail(s"openssl: $made")
   val pem = fs.readText(cert).getOrElse(fail("no certificate"))
   val child = Command(
-    bin, "serve", "--socket", socket, "--listen", s"127.0.0.1:$port", "--tls-cert", cert,
-    "--tls-key", key,
-  ).withEnv("TERNDB_PASSWORD", TestPassword).toFile("/dev/null").start().getOrElse(
-    fail("the server does not start")
-  )
+    bin,
+    "serve",
+    "--socket",
+    socket,
+    "--listen",
+    s"127.0.0.1:$port",
+    "--tls-cert",
+    cert,
+    "--tls-key",
+    key,
+  ).withEnv(
+    "TERNDB_PASSWORD",
+    TestPassword,
+  ).toFile("/dev/null").start().getOrElse(fail("the server does not start"))
   var tries = 0
   while tries < 200 and not fs.exists(socket)
     sleep(millis(25))
@@ -116,9 +146,9 @@ hexOf(o: Out) -> string = toHex(o.toArray().toVector)
 
 // Hex, whitespace ignored, as octets.
 unhex(text: string) -> Array[byte] =
-  fromHex(
-    text.replace(" ", "").replace("\n", "")
-  ).getOrElse(fail(s"not hexadecimal: $text")).toArray()
+  fromHex(text.replace(" ", "").replace(
+    "\n", ""
+  )).getOrElse(fail(s"not hexadecimal: $text")).toArray()
 
 // The prelude's `assertEq`, naming the case that failed.
 assertEqAt[T: Eq & Debug](actual: T, expected: T, where: string)

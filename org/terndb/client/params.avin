@@ -28,9 +28,11 @@ encodeParams(
   val rows = if tuples.isEmpty then [Vector.empty[TernValue]()] else tuples
   val o = Out().uvar(long(rows.length)).uvar(0)
   for row in rows
-    if row.length != types.length then return Err(
-      BadParam(row.length, s"${row.length} values for ${types.length} declared parameters")
-    )
+    if row.length != types.length
+      return Err(BadParam(
+        row.length,
+        s"${row.length} values for ${types.length} declared parameters",
+      ))
     var i = 0
     while i < row.length
       encodeValue(o, types(i), row(i)).mapErr(m -> BadParam(i, m))?
@@ -68,10 +70,11 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
     (Scalar(6, _), Float(x)) -> o.u64(x.toBits)
     (Scalar(7, args), Decimal(d)) ->
       if args(0) > 38 then o.str(d.toString)
-      else int128(
-        o,
-        d.round(int(args(1))).unscaled * pow10(int(args(1)) - d.round(int(args(1))).scale),
-      )?
+      else
+        int128(
+          o,
+          d.round(int(args(1))).unscaled * pow10(int(args(1)) - d.round(int(args(1))).scale),
+        )?
     (Scalar(7, args), Int(n)) -> if args(0) > 38 then o.str(s"$n") else int128(
       o,
       BigInt(n) * pow10(int(args(1))),
@@ -87,22 +90,16 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
     (Scalar(k, _), TimeValue(n)) if k == 11 or k == 69 -> o.u64(n)
     (Scalar(k, _), Timestamp(n)) if k == 12 or k == 70 -> o.u64(n)
     (Scalar(k, _), Timestamptz(n)) if k == 13 or k == 71 -> o.u64(n)
-    (
-      Scalar(14, _),
-      Interval(m, d, us),
-    ) -> o.u32(long(m) & 0xffffffff).u32(long(d) & 0xffffffff).u64(us)
-    (Scalar(15, _), Uuid(b)) -> if b.length != 16 then return Err(
-      "a uuid of other than 16 octets"
-    ) else o.raw(b.toArray())
+    (Scalar(14, _), Interval(m, d, us)) -> o.u32(long(m) & 0xffffffff).u32(long(d) & 0xffffffff).u64(us)
+    (Scalar(15, _), Uuid(b)) -> if b.length != 16 then return Err("a uuid of other than 16 octets") else o.raw(b.toArray())
     (Scalar(30, _), Money(n)) -> o.u64(n)
     (Scalar(72, _), TimeTz(us, offset)) -> o.u64(us).u32(long(offset) & 0xffffffff)
     (Scalar(73, _), IntervalYm(m)) -> o.u32(long(m) & 0xffffffff)
     (Scalar(74, _), IntervalDt(us)) -> o.u64(us)
     (Scalar(68, args), DecFloat(b)) ->
       val width = if args(0) == 16 then 8 else 16
-      if b.length != width then return Err(
-        s"a decfloat(${args(0)}) of ${b.length} octets, not $width"
-      )
+      if b.length != width
+        return Err(s"a decfloat(${args(0)}) of ${b.length} octets, not $width")
       o.raw(b.toArray())
     (
       Scalar(k, _),
@@ -159,9 +156,8 @@ private inet(o: Out, family: int, prefix: int, address: Vector[byte]) -> Result[
 private bits(o: Out, count: int, octets: Vector[byte]) -> Result[unit, string]
   if count < 0 then return Err(s"a bit count of $count")
   if octets.length != (count + 7) / 8 then return Err(s"$count bits in ${octets.length} octets")
-  if count rem 8 != 0 and (int(octets(octets.length - 1)) & ((1 << (8 - count rem 8)) - 1)) != 0 then return Err(
-    "padding bits that are not zero"
-  )
+  if count rem 8 != 0 and (int(octets(octets.length - 1)) & ((1 << (8 - count rem 8)) - 1)) != 0
+    return Err("padding bits that are not zero")
   o.u32(long(count)).raw(octets.toArray())
   Ok(())
 

@@ -33,10 +33,8 @@ noParams()
 
 @test("a block of three tuples is row-major")
 threeTuples()
-  val b = encodeParams(
-    [s(2), s(0)],
-    [[Int(1), Bool(true)], [Int(2), Bool(false)], [Int(-1), Bool(true)]],
-  )
+  val b =
+    encodeParams([s(2), s(0)], [[Int(1), Bool(true)], [Int(2), Bool(false)], [Int(-1), Bool(true)]])
   assertEq(b.map(x -> toHex(x)).getOrElse("?"), "0300" + "0100000001" + "0200000000" + "ffffffff01")
 
 @test("a tuple of the wrong arity is C0005")
@@ -170,9 +168,7 @@ uuidParam()
 moneyParam()
   assertEq(one(s(30), Money(-150)), "6affffffffffffff")
 
-@test(
-  "inet and cidr: 18 octets, an IPv4 address in the first 4; bad families, lengths and prefixes refused"
-)
+@test("inet and cidr: 18 octets, an IPv4 address in the first 4; bad families, lengths and prefixes refused")
 inetParam()
   assertEq(
     one(s(31), Inet(4, 24, bytesOf("c0a80001"))),

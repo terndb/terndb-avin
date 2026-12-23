@@ -23,11 +23,8 @@ connectsAndRuns() -> Result[unit, TernError]
   defer s.stop()
   val c = s.connect()?
   c.ping()?
-  val env = valuesEnvelope(
-    [I64],
-    [("x", I64), ("label", Scalar(8, []))],
-    [[param(0), textLiteral("one")]],
-  )
+  val env =
+    valuesEnvelope([I64], [("x", I64), ("label", Scalar(8, []))], [[param(0), textLiteral("one")]])
   val r = c.execute(env, 50)?
   assert(r.rows.length == 1, s"$r")
   assert(r.rows(0).get[long]("x")? == 50)
@@ -53,9 +50,11 @@ nestedNullUnicode() -> Result[unit, TernError]
   defer s.stop()
   val c = s.connect()?
   val inner = RecordType([("y", I64)])
-  val nested = (b: string) -> relationOf(
-    valuesRel(b, [("y", I64)], [[int64Literal(1)], [int64Literal(2)]])
-  )
+  val nested = (b: string) -> relationOf(valuesRel(
+    b,
+    [("y", I64)],
+    [[int64Literal(1)], [int64Literal(2)]],
+  ))
   val env = valuesEnvelope(
     [],
     [("n", BagType(inner)), ("z", NullableType(I64)), ("t", Scalar(8, []))],
@@ -88,9 +87,11 @@ versionMismatch() -> Result[unit, TernError]
   if not live() then return Ok(())
   val s = startServer("version")
   defer s.stop()
-  client.connect(
-    TernConfig(socket = Some(s.socket), password = Some(TestPassword), wireVersions = [(9, 0)])
-  ) match
+  client.connect(TernConfig(
+    socket = Some(s.socket),
+    password = Some(TestPassword),
+    wireVersions = [(9, 0)],
+  )) match
     Err(e) -> assert(e.code == "W1005", s"$e")
     Ok(_) -> fail("connected at wire 9")
   Ok(())
@@ -269,21 +270,17 @@ sqlTransactionControl() -> Result[unit, TernError]
     assert(sqlRefusal(c, text) == "Q8017", text)
   c.close()
 
-@test(
-  "below wire 1.2 the client refuses SQL text with C0010 before sending it, so the connection lives"
-)
+@test("below wire 1.2 the client refuses SQL text with C0010 before sending it, so the connection lives")
 sqlBelowOneTwo() -> Result[unit, TernError]
   if not live() then return Ok(())
   val s = startServer("old")
   defer s.stop()
   for minor in [long(0), long(1)]
-    val c = client.connect(
-      TernConfig(
-        socket = Some(s.socket),
-        password = Some(TestPassword),
-        wireVersions = [(1, minor)],
-      )
-    )?
+    val c = client.connect(TernConfig(
+      socket = Some(s.socket),
+      password = Some(TestPassword),
+      wireVersions = [(1, minor)],
+    ))?
     assert(c.session.map(x -> x.wireMinor) == Some(minor))
     assert(codeOf(c.sql("SELECT 1::int64 AS n")) == "C0010")
     assert(codeOf(c.sql("SELECT $1::int64 AS n", 1)) == "C0010")
@@ -397,10 +394,11 @@ scramPlusOverTls() -> Result[unit, TernError]
   assert(c.sql("SELECT 7::int64 AS n")?.rows(0).get[long]("n")? == 7)
   c.close()?
   assert(codeOf(client.connect(TernConfig(
-    host = "localhost",
-    port = 47365,
-    password = Some("wrong"),
-    trustedPem = Some(pem),
-    methods = ["scram-sha-256-plus"],
-  ))) == "W3001")
+      host = "localhost",
+      port = 47365,
+      password = Some("wrong"),
+      trustedPem = Some(pem),
+      methods = ["scram-sha-256-plus"],
+    )))
+    == "W3001")
   Ok(())

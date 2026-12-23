@@ -110,9 +110,10 @@ class In(val data: Array[byte], val code: string = "W1001")
     Err(Protocol(if code == "Q1001" then "Q1003" else code, message))
 
   private need(n: int) -> Result[unit, TernError] =
-    if n < 0 or n > data.length - at then fail(
-      s"the payload ends early: $n octets wanted, $remaining left"
-    ) else Ok(())
+    if n < 0 or n > data.length - at
+      fail(s"the payload ends early: $n octets wanted, $remaining left")
+    else
+      Ok(())
 
   u8() -> Result[int, TernError]
     need(1)?

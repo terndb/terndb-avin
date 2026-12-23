@@ -151,9 +151,8 @@ object TernType
       19 -> ListType(decodeAt(p, depth + 1)?)
       20 ->
         val inner = decodeAt(p, depth + 1)?
-        if inner.isNullable then return Err(
-          Protocol(canonical(input.code), "a nullable type around a nullable type")
-        )
+        if inner.isNullable
+          return Err(Protocol(canonical(input.code), "a nullable type around a nullable type"))
         NullableType(inner)
       75 -> ArrayType(decodeAt(p, depth + 1)?, p.uvar()?)
       76 -> RangeType(decodeAt(p, depth + 1)?)

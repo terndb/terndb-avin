@@ -53,11 +53,11 @@ data Session(
 
 // A connection to TernDB. It belongs to one thread at a time; a pool lends it out.
 class Connection(
-    private val input: StreamReader,
-    private val output: StreamWriter,
-    val config: TernConfig,
-    // The TLS connection's `tls-exporter` channel binding (RFC 9266); absent on a Unix socket.
-    private val channelBinding: Option[Vector[byte]] = None,
+  private val input: StreamReader,
+  private val output: StreamWriter,
+  val config: TernConfig,
+  // The TLS connection's `tls-exporter` channel binding (RFC 9266); absent on a Unix socket.
+  private val channelBinding: Option[Vector[byte]] = None,
 )
   private val decoder = Decoder(true)
   private var serverMaxFrame: long = DefaultMaxFrame
@@ -137,9 +137,11 @@ class Connection(
   // The next message on `stream`; a response on any other is `W1001` (§1.5 rule 5).
   receiveOn(stream: long) -> Result[Message, TernError]
     val env = receive()?
-    if env.stream != stream then return Err(
-      broken(Protocol("W1001", s"a response on stream ${env.stream}, which is not open"))
-    )
+    if env.stream != stream
+      return Err(broken(Protocol(
+        "W1001",
+        s"a response on stream ${env.stream}, which is not open",
+      )))
     Message.decode(env.kind, env.payload, wireMinor).mapErr(e -> broken(e))
 
   // A fresh SCRAM exchange for `method`, if it is a SCRAM method: `-plus` binds it to the TLS
@@ -178,28 +180,20 @@ class Connection(
     decoder.maxFrame = c.maxFrameSize
     val hello = receiveOn(0)? match
       ServerHello(wm, wn, tm, tn, version, maxFrame, method, data, _) ->
-        if not offered(c.wireVersions, wm, wn) or not offered(c.treeVersions, tm, tn) then return Err(
-          broken(
-            Protocol(
-              "W1001",
-              s"the server chose wire $wm.$wn, tree $tm.$tn, which were not offered",
-            )
-          )
-        )
-        if not methods.contains(method) then return Err(
-          broken(Auth("W3002", s"the server chose `$method`, which was not offered"))
-        )
-        if downgraded(methods, method, c.allowDowngrade) then return Err(
-          broken(
-            Auth(
-              "W3002",
-              s"the server chose `$ScramMethod` where `$ScramPlusMethod` was offered over TLS",
-            )
-          )
-        )
-        if maxFrame < 65536 or maxFrame > long(int.MaxValue) then return Err(
-          broken(Protocol("W1001", s"a max_frame_size of $maxFrame"))
-        )
+        if not offered(c.wireVersions, wm, wn) or not offered(c.treeVersions, tm, tn)
+          return Err(broken(Protocol(
+            "W1001",
+            s"the server chose wire $wm.$wn, tree $tm.$tn, which were not offered",
+          )))
+        if not methods.contains(method)
+          return Err(broken(Auth("W3002", s"the server chose `$method`, which was not offered")))
+        if downgraded(methods, method, c.allowDowngrade)
+          return Err(broken(Auth(
+            "W3002",
+            s"the server chose `$ScramMethod` where `$ScramPlusMethod` was offered over TLS",
+          )))
+        if maxFrame < 65536 or maxFrame > long(int.MaxValue)
+          return Err(broken(Protocol("W1001", s"a max_frame_size of $maxFrame")))
         serverMaxFrame = maxFrame
         (wm, wn, tm, tn, version, method, data)
       m -> return Err(broken(Protocol("W1004", s"$m where ServerHello was expected")))
@@ -213,23 +207,31 @@ class Connection(
         serverFirst = receiveOn(0)? match
           AuthChallenge(d) -> d
           m -> return Err(broken(Protocol("W1004", s"$m where AuthChallenge was expected")))
-      val text = string.fromUtf8(serverFirst.toArray()).mapErr(
-        _ -> broken(Auth("W3001", "a server-first message that is not UTF-8"))
-      )?
+      val text = string.fromUtf8(serverFirst.toArray()).mapErr(_ ->
+        broken(Auth("W3001", "a server-first message that is not UTF-8")))?
       send(0, AuthResponse(s.final(text).mapErr(e -> broken(e))?.bytes))?
       verifier = Some(s)
     elif method == TokenMethod and method != methods(0)
       send(0, AuthResponse(c.token.getOrElse("").bytes))?
     receiveOn(0)? match
       Ready(id, role, inFlight, txns, maxMessage, _, catalog, final) ->
-        if maxMessage < 16777216 or inFlight < 16 or txns < 1 then return Err(
-          broken(Protocol("W1001", "a Ready below the protocol's least limits"))
-        )
+        if maxMessage < 16777216 or inFlight < 16 or txns < 1
+          return Err(broken(Protocol("W1001", "a Ready below the protocol's least limits")))
         if verifier is Some(v)
           v.verify(string.fromUtf8(final.toArray()).getOrElse("")).mapErr(e -> broken(e))?
-        session = Some(
-          Session(wm, wn, tm, tn, version, id, role == 1, inFlight, txns, maxMessage, catalog)
-        )
+        session = Some(Session(
+          wm,
+          wn,
+          tm,
+          tn,
+          version,
+          id,
+          role == 1,
+          inFlight,
+          txns,
+          maxMessage,
+          catalog,
+        ))
         Ok(())
       m -> Err(broken(Protocol("W1004", s"$m where Ready was expected")))
 
@@ -245,9 +247,8 @@ class Connection(
           elif env.stream == 0 and env.kind == TypeError
             isBroken = true
             if Message.decode(env.kind, env.payload)? is ErrorMessage(e) then return Err(Server(e))
-          elif env.stream != 0 then return Err(
-            broken(Protocol("W1001", s"a response on stream ${env.stream} while idle"))
-          )
+          elif env.stream != 0
+            return Err(broken(Protocol("W1001", s"a response on stream ${env.stream} while idle")))
         None ->
           val bytes = input.read(65536).mapErr(e -> broken(Io(e)))?
           if bytes.length == 0 then return Err(broken(ConnectionClosed))
@@ -263,11 +264,8 @@ class Connection(
   // Runs the SQL text `sql` (one statement) with `params`, encoded by the types the server gives
   // its `$1`, `$2`, …: with parameters, the text is described first by a `PrepareSql` with handle 0
   // (§4.7 rule 6). Needs wire 1.2.
-  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError] = sqlIn(
-    0,
-    text,
-    params.map(p -> p.toTern),
-  )
+  sql(text: string, params: ToTern*) -> Result[QueryResult, TernError] =
+    sqlIn(0, text, params.map(p -> p.toTern))
 
   // `ExecuteSql` of `text` on the transaction `txn` (0 for an implicit one). The describing
   // `PrepareSql` names the same transaction, so the text is typed against the catalog the statement
@@ -294,18 +292,18 @@ class Connection(
   // Fails, before anything is sent, where the negotiated wire version has no SQL text (§2.2 rule 6).
   private needsSql(what: string) -> Result[unit, TernError] =
     if isClosed or isBroken then Err(ConnectionClosed)
-    elif wireMinor < 2 then Err(
-      Unsupported(s"$what needs wire 1.2; the server negotiated 1.$wireMinor")
-    )
+    elif wireMinor < 2
+      Err(Unsupported(s"$what needs wire 1.2; the server negotiated 1.$wireMinor"))
     else Ok(())
 
   // Prepares the tree envelope `envelope` under a new handle.
   prepare(envelope: Vector[byte]) -> Result[PreparedStatement, TernError]
     val handle = newHandle()
     val stmt = prepared(handle, Prepare(handle, envelope))?
-    if wireMinor >= 2 then Ok(stmt) else Ok(
-      PreparedStatement(handle, stmt.shape, stmt.resultType, envelopeParamTypes(envelope)?)
-    )
+    if wireMinor >= 2
+      Ok(stmt)
+    else
+      Ok(PreparedStatement(handle, stmt.shape, stmt.resultType, envelopeParamTypes(envelope)?))
 
   private prepared(handle: long, m: Message) -> Result[PreparedStatement, TernError]
     val stream = newStream()
@@ -322,9 +320,8 @@ class Connection(
     start(ExecutePrepared(0, None, ExecOptions(), ByHandle(stmt.handle), block))?.collect()
 
   // Releases a prepared statement's handle.
-  closePrepared(stmt: PreparedStatement) -> Result[unit, TernError] = simple(
-    ClosePrepared(stmt.handle)
-  )
+  closePrepared(stmt: PreparedStatement) -> Result[unit, TernError] =
+    simple(ClosePrepared(stmt.handle))
 
   // Sends the request `m` (an `Execute`, `ExecuteSql` or `ExecutePrepared`) and reads its
   // `ResultHeader`; the cursor reads the rest.
@@ -451,9 +448,8 @@ class Transaction(val connection: Connection, val txn: long, val txid: long, val
 
   savepoint(name: string) -> Result[unit, TernError] = connection.simple(Savepoint(txn, name))
 
-  rollbackTo(name: string) -> Result[unit, TernError] = connection.simple(
-    RollbackToSavepoint(txn, name)
-  )
+  rollbackTo(name: string) -> Result[unit, TernError] =
+    connection.simple(RollbackToSavepoint(txn, name))
 
   release(name: string) -> Result[unit, TernError] = connection.simple(ReleaseSavepoint(txn, name))
 
@@ -512,12 +508,10 @@ class Cursor(val connection: Connection, val stream: long, private var credit: O
       BatchMessage(payload) ->
         val root = tree match
           Some(r) -> r
-          None -> return Err(
-            fatal(Protocol("W1008", "a Batch for a statement that returns no value"))
-          )
-        if credit.exists(left -> left <= 0) then return Err(
-          fatal(Protocol("W1001", "a Batch that starts while the credit is spent"))
-        )
+          None ->
+            return Err(fatal(Protocol("W1008", "a Batch for a statement that returns no value")))
+        if credit.exists(left -> left <= 0)
+          return Err(fatal(Protocol("W1001", "a Batch that starts while the credit is spent")))
         credit = credit.map(left -> left - long(payload.length))
         val batch = decodeBatch(root, payload.toArray()).mapErr(e -> fatal(e))?
         Ok(Some(batch.rows.map(v -> Row.of(columns, v))))
@@ -556,9 +550,8 @@ class Cursor(val connection: Connection, val stream: long, private var credit: O
     while true
       nextBatch()? match
         Some(batch) -> rows.addAll(batch)
-        None -> return Ok(
-          QueryResult(txid, snapshot, shape, resultType, rows.toVector, counts, commit)
-        )
+        None ->
+          return Ok(QueryResult(txid, snapshot, shape, resultType, rows.toVector, counts, commit))
     Ok(QueryResult(txid, snapshot, shape, resultType, rows.toVector, counts, commit))
 
 // Connects with `config` and runs the handshake.
@@ -615,42 +608,33 @@ class Scram(
     var iterations = 0
     for part in serverFirst.split(",")
       if part.startsWith("r=") then combined = part.slice(2, part.byteLength)
-      elif part.startsWith("s=") then salt = fromBase64(part.slice(2, part.byteLength)).mapErr(
-        _ -> Auth("W3001", "a SCRAM salt that is not base64")
-      )?
-      elif part.startsWith("i=") then iterations = part.slice(
-        2,
-        part.byteLength,
-      ).toIntOption.getOrElse(0)
-    if not combined.startsWith(nonce) or combined.byteLength <= nonce.byteLength then return Err(
-      Auth("W3001", "the server's SCRAM nonce does not extend the client's")
-    )
-    if iterations < 1 or salt.isEmpty then return Err(
-      Auth("W3001", "a SCRAM server-first message without salt or iterations")
-    )
+      elif part.startsWith("s=")
+        salt = fromBase64(part.slice(2, part.byteLength)).mapErr(_ ->
+          Auth("W3001", "a SCRAM salt that is not base64"))?
+      elif part.startsWith("i=")
+        iterations = part.slice(2, part.byteLength).toIntOption.getOrElse(0)
+    if not combined.startsWith(nonce) or combined.byteLength <= nonce.byteLength
+      return Err(Auth("W3001", "the server's SCRAM nonce does not extend the client's"))
+    if iterations < 1 or salt.isEmpty
+      return Err(Auth("W3001", "a SCRAM server-first message without salt or iterations"))
     val salted = pbkdf2HmacSha256(password.bytes, salt, iterations, 32)
     val clientKey = hmacSha256(salted, "Client Key".bytes)
     val storedKey = sha256(clientKey)
     val withoutProof = s"c=$channel,r=$combined"
     val authMessage = firstBare + "," + serverFirst + "," + withoutProof
     val clientSignature = hmacSha256(storedKey, authMessage.bytes)
-    val proof = Vector.tabulate(
-      clientKey.length,
-      i -> byte(int(clientKey(i)) ^ int(clientSignature(i))),
-    )
+    val proof =
+      Vector.tabulate(clientKey.length, i -> byte(int(clientKey(i)) ^ int(clientSignature(i))))
     serverSignature = hmacSha256(hmacSha256(salted, "Server Key".bytes), authMessage.bytes)
     Ok(withoutProof + ",p=" + toBase64(proof))
 
   verify(serverFinal: string) -> Result[unit, TernError]
-    if not serverFinal.startsWith("v=") then return Err(
-      Auth("W3001", s"a SCRAM server-final message `$serverFinal`")
-    )
-    val sent = fromBase64(serverFinal.slice(2, serverFinal.byteLength)).mapErr(
-      _ -> Auth("W3001", "a SCRAM signature that is not base64")
-    )?
-    if serverSignature.isEmpty or not constantTimeEquals(sent, serverSignature) then return Err(
-      Auth("W3001", "the server's SCRAM signature is wrong")
-    )
+    if not serverFinal.startsWith("v=")
+      return Err(Auth("W3001", s"a SCRAM server-final message `$serverFinal`"))
+    val sent = fromBase64(serverFinal.slice(2, serverFinal.byteLength)).mapErr(_ ->
+      Auth("W3001", "a SCRAM signature that is not base64"))?
+    if serverSignature.isEmpty or not constantTimeEquals(sent, serverSignature)
+      return Err(Auth("W3001", "the server's SCRAM signature is wrong"))
     Ok(())
 
 // A SCRAM `saslname`: `=` and `,` escaped (RFC 5802 §5.1).

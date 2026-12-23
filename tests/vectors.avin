@@ -57,12 +57,8 @@ private roundTrip(name: string) -> Vector[Message]
     assert(m.isOk, s"$name: $m")
     val msg = m.getOrElse(Message.Terminate)
     messages.addOne(msg)
-    for f in framesOf(
-      msg.kind,
-      e.stream,
-      msg.encode(),
-      1048576,
-    ) do again.addAll(f.encode().toVector)
+    for f in framesOf(msg.kind, e.stream, msg.encode(), 1048576)
+      again.addAll(f.encode().toVector)
   assert(again.toVector == v.octets.toVector, s"$name re-encodes to the same octets")
   messages.toVector
 
@@ -118,9 +114,7 @@ acceptVectors()
   ]
     roundTrip(name)
 
-@test(
-  "prepared-params carries the envelope's one parameter type, int64; prepared, at wire 1.0, carries none"
-)
+@test("prepared-params carries the envelope's one parameter type, int64; prepared, at wire 1.0, carries none")
 preparedParams()
   val (shape, catalog, t, params) = roundTrip("prepared")(0) match
     Prepared(s, c, ty, p) -> (s, c, ty, p)
@@ -131,9 +125,7 @@ preparedParams()
     [Prepared(shape, catalog, t, Some([Scalar(KindInt64, [])]))],
   )
 
-@test(
-  "prepared-params read as wire 1.0 has trailing octets (W1001); prepared read as 1.2 ends early (W1001)"
-)
+@test("prepared-params read as wire 1.0 has trailing octets (W1001); prepared read as 1.2 ends early (W1001)")
 preparedParamsWrongMinor()
   for (name, minor) in [("prepared-params", long(0)), ("prepared", long(2))]
     val envs = envelopes(load(name)).getOrElse([])
@@ -176,9 +168,7 @@ prepareSqlWithoutTxn()
   val old = [byte(7), byte(8)] ++ "SELECT 1".bytes
   assertEq(codeOf(Message.decode(0x15, old.toArray(), 2)), "W1001")
 
-@test(
-  "params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)"
-)
+@test("params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)")
 paramsTrailingOctets()
   val envs = envelopes(load("params-trailing-octets")).getOrElse([])
   assert(envs.length == 1)

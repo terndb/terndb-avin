@@ -54,13 +54,15 @@ private registered(code: string) -> (string, bool, bool) =
   Registry.find(r -> r.0 == code).getOrElse(fail(s"$code is not in the registry"))
 
 private serverError(code: string, retryable: bool) -> TernError =
-  ServerFailure(
-    ServerError([ErrorEntry(code, "m", "", [], None)], retryable, Unaffected, None, None)
-  )
+  ServerFailure(ServerError(
+    [ErrorEntry(code, "m", "", [], None)],
+    retryable,
+    Unaffected,
+    None,
+    None,
+  ))
 
-@test(
-  "every W code the client raises as a protocol failure is fatal and not retryable, as registered"
-)
+@test("every W code the client raises as a protocol failure is fatal and not retryable, as registered")
 protocolCodes()
   for code in ["W1001", "W1003", "W1004", "W1007", "W1008"]
     val (_, fatal, retryable) = registered(code)
@@ -68,9 +70,7 @@ protocolCodes()
     assertEqAt(Protocol(code, "x").retryable, retryable, code)
     assertEq(Protocol(code, "x").code, code)
 
-@test(
-  "every W code the client raises as an authentication failure is fatal and not retryable, as registered"
-)
+@test("every W code the client raises as an authentication failure is fatal and not retryable, as registered")
 authCodes()
   for code in ["W3001", "W3002"]
     val (_, fatal, retryable) = registered(code)

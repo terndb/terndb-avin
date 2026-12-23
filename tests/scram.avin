@@ -11,8 +11,10 @@ import org.terndb.client.{
 }
 
 private val ClientNonce = "rOprNGfwEbeRWgbNEkqO"
+
 private val ServerFirst =
   "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+
 private val Combined = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
 private val Binding = Vector.tabulate(32, i -> byte(i))
 private val PlusChannel = "c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
@@ -49,7 +51,10 @@ plusAlteredBinding() -> Result[unit, TernError]
   val s = plus(altered)
   val final = s.final(ServerFirst)?
   assert(final != PlusFinal, final)
-  assert(final.startsWith("c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4e,"), final)
+  assert(
+    final.startsWith("c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4e,"),
+    final,
+  )
   assertEq(codeOf(s.verify(PlusServerFinal)), "W3001")
   s.verify("v=/pV1ANPaEggbd9AqdlpLYKCrlNmkBZFzf/CKFloH2Yo=")
 
@@ -76,7 +81,10 @@ badServerFinal() -> Result[unit, TernError]
 @test("a server nonce that does not extend the client's, or no salt or count, is W3001")
 badServerFirst()
   assertEq(codeOf(plus().final("r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")), "W3001")
-  assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")), "W3001")
+  assertEq(
+    codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")),
+    "W3001",
+  )
   assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,i=4096")), "W3001")
   assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==")), "W3001")
   assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0")), "W3001")

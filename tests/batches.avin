@@ -42,35 +42,29 @@ oneEmptyText()
 @test("the tuple number is carried")
 tupleNumber()
   val root = resultColumns(BagType(UserT)).getOrElse(fail("no tree"))
-  val d = decodeBatch(
-    root,
-    batch([(1, 0), (1, 0), (1, 0)], [u64s([1]), u32s([0, 1]), utf8("a")], 300),
-  )
+  val d =
+    decodeBatch(root, batch([(1, 0), (1, 0), (1, 0)], [u64s([1]), u32s([0, 1]), utf8("a")], 300))
   assertEq(d.map(b -> b.tuple).getOrElse(-1), long(300))
 
 // --- §6.5: placeholders under a null record (V17's shape) ---
 
 private val UT: TernType = UnionType([("a", rec([])), ("b", rec([("x", Int16T)]))])
 
-private val V17T: TernType = rec(
-  [("r", opt(rec([("a", Int64T), ("s", TextT), ("l", ListType(rec([("v", Int32T)]))), ("u", UT)])))]
-)
+private val V17T: TernType = rec([
+  ("r", opt(rec([("a", Int64T), ("s", TextT), ("l", ListType(rec([("v", Int32T)]))), ("u", UT)]))),
+])
 
-private val V17Row1: TernValue = Record(
-  [
-    (
-      "r",
-      Record(
-        [
-          ("a", Int(5)),
-          ("s", Text("hi")),
-          ("l", Relation([Record([("v", Int(7))])])),
-          ("u", Variant("b", 1, Record([("x", Int(3))]))),
-        ]
-      ),
-    ),
-  ]
-)
+private val V17Row1: TernValue = Record([
+  (
+    "r",
+    Record([
+      ("a", Int(5)),
+      ("s", Text("hi")),
+      ("l", Relation([Record([("v", Int(7))])])),
+      ("u", Variant("b", 1, Record([("x", Int(3))]))),
+    ]),
+  ),
+])
 
 // Row 0's `r` is null, row 1's is whole; `parts` overrides the buffers of the canonical layout.
 private v17(
@@ -212,22 +206,17 @@ underNullNullableUnion()
   )
   assertEq(refusedWith(t, bad), "W1008")
 
-@test(
-  "a relation's elements under a live slot are not placeholders: a null record above an empty list is fine"
-)
+@test("a relation's elements under a live slot are not placeholders: a null record above an empty list is fine")
 relationResetsUnder()
   val t = rec([("l", ListType(opt(Int64T)))])
-  val rows = ok(
-    t,
-    batch([(1, 0), (1, 0), (2, 1)], [u32s([0, 2]), validity([true, false]), u64s([4, 0])]),
-  )
+  val rows =
+    ok(t, batch([(1, 0), (1, 0), (2, 1)], [u32s([0, 2]), validity([true, false]), u64s([4, 0])]))
   assertEq(rows, [Record([("l", Relation([Int(4), Null]))])])
 
 // --- V18: a nullable union ---
 
-private val V18T: TernType = rec(
-  [("u", opt(UnionType([("a", rec([("x", Int32T)])), ("b", rec([]))])))]
-)
+private val V18T: TernType =
+  rec([("u", opt(UnionType([("a", rec([("x", Int32T)])), ("b", rec([]))])))])
 
 private v18(
     disc: Vector[int] = [0, 0, 0, 0, 1],
@@ -291,10 +280,8 @@ private wideNodes(k: int, counts: Vector[(int, int)]) -> Vector[(int, int)]
 @test("V25: a union of 257 variants takes 2-octet little-endian discriminants")
 union257()
   val t = wideUnion(257)
-  val rows = ok(
-    t,
-    batch(wideNodes(257, [(256, 1), (1, 1)]), [u16s([256, 1]), u32s([0, 0]), u16s([5])]),
-  )
+  val rows =
+    ok(t, batch(wideNodes(257, [(256, 1), (1, 1)]), [u16s([256, 1]), u32s([0, 0]), u16s([5])]))
   assertEq(
     rows,
     [

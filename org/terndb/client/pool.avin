@@ -51,17 +51,15 @@ object TernPool
       minIdle: int = 0,
       acquireTimeout: Option[Duration] = None,
       maxWaiting: Option[int] = None,
-  ) -> TernPool = TernPool(
-    Pool[Connection, TernError](
-      () -> connect(config),
-      maxSize,
-      minIdle,
-      validate = Some(c -> not c.isBroken and not c.isClosed),
-      destroy = Some(c -> discard(c)),
-      acquireTimeout = acquireTimeout,
-      maxWaiting = maxWaiting,
-    )
-  )
+  ) -> TernPool = TernPool(Pool[Connection, TernError](
+    () -> connect(config),
+    maxSize,
+    minIdle,
+    validate = Some(c -> not c.isBroken and not c.isClosed),
+    destroy = Some(c -> discard(c)),
+    acquireTimeout = acquireTimeout,
+    maxWaiting = maxWaiting,
+  ))
 
 private discard(c: Connection)
   _ = c.close()

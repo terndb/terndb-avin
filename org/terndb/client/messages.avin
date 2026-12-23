@@ -270,14 +270,10 @@ impl Message
       Cancel -> ()
       Credit(n) -> o.uvar(n)
       ServerHello(wm, wn, tm, tn, version, maxFrame, method, data, compression) ->
-        o.uvar(wm).uvar(wn).uvar(tm).uvar(tn).str(version).uvar(
-          maxFrame
-        ).str(method).binV(data).str(compression)
+        o.uvar(wm).uvar(wn).uvar(tm).uvar(tn).str(version).uvar(maxFrame).str(method).binV(data).str(compression)
       AuthChallenge(data) -> o.binV(data)
       Ready(id, role, inFlight, txns, maxMessage, horizon, catalog, final) ->
-        o.uvar(id).uvar(
-          long(role)
-        ).uvar(inFlight).uvar(txns).uvar(maxMessage).uvar(horizon).uvar(catalog).binV(final)
+        o.uvar(id).uvar(long(role)).uvar(inFlight).uvar(txns).uvar(maxMessage).uvar(horizon).uvar(catalog).binV(final)
       Pong(n) -> o.u64(n)
       Goodbye(code, message, grace) -> o.str(code).str(message).uvar(grace)
       Prepared(shape, catalog, t, params) ->
@@ -325,9 +321,7 @@ private head(o: Out, txn: long, implicit: Option[TxnOptions], e: ExecOptions)
 private txnOptions(o: Out, t: TxnOptions)
   optEnum(o, t.isolation)
   optEnum(o, t.synchronous)
-  o.optBool(t.readOnly).optUvar(t.after).optUvar(t.lockTimeoutMs).optUvar(
-    t.replicaWaitTimeoutMs
-  ).optUvar(t.maxLagMs)
+  o.optBool(t.readOnly).optUvar(t.after).optUvar(t.lockTimeoutMs).optUvar(t.replicaWaitTimeoutMs).optUvar(t.maxLagMs)
 
 private errorPayload(o: Out, e: ServerError)
   o.uvar(long(e.entries.length))
@@ -368,9 +362,8 @@ object Message
           r.optUvar()?,
           r.optUvar()?,
         )
-        if user.isEmpty or database.isEmpty or methods.isEmpty then return r.fail(
-          "an empty user, database or method list"
-        )
+        if user.isEmpty or database.isEmpty or methods.isEmpty
+          return r.fail("an empty user, database or method list")
         ClientHello(
           wire,
           tree,
@@ -458,9 +451,8 @@ object Message
       0xA2 ->
         val state = r.ordinal(3, "transaction state")?
         val commit = r.optUvar()?
-        if (state == 0) != commit.isDefined then return r.fail(
-          "a TxnStatus whose commit does not match its state"
-        )
+        if (state == 0) != commit.isDefined
+          return r.fail("a TxnStatus whose commit does not match its state")
         TxnStatus(state, commit)
       0xC0 -> ErrorMessage(errorOf(r)?)
       t -> return r.fail(s"an unknown message type $t")
@@ -475,9 +467,8 @@ private versionsOf(r: In) -> Result[Vector[(long, long)], TernError]
   while i < n
     val major = r.uvar()?
     val minor = r.uvar()?
-    if i > 0 and major >= out(i - 1).0 then return r.fail(
-      "version majors that are not strictly descending"
-    )
+    if i > 0 and major >= out(i - 1).0
+      return r.fail("version majors that are not strictly descending")
     out.addOne((major, minor))
     i += 1
   Ok(out.toVector)
@@ -520,17 +511,15 @@ private execOptionsOf(r: In) -> Result[ExecOptions, TernError] =
   Ok(ExecOptions(r.optUvar()?, r.optUvar()?, r.optUvar()?, r.optUvar()?))
 
 private txnOptionsOf(r: In) -> Result[TxnOptions, TernError] =
-  Ok(
-    TxnOptions(
-      optEnumOf(r, 3)?,
-      optEnumOf(r, 4)?,
-      r.optBool()?,
-      r.optUvar()?,
-      r.optUvar()?,
-      r.optUvar()?,
-      r.optUvar()?,
-    )
-  )
+  Ok(TxnOptions(
+    optEnumOf(r, 3)?,
+    optEnumOf(r, 4)?,
+    r.optBool()?,
+    r.optUvar()?,
+    r.optUvar()?,
+    r.optUvar()?,
+    r.optUvar()?,
+  ))
 
 private errorOf(r: In) -> Result[ServerError, TernError]
   val n = r.count()?
@@ -548,9 +537,8 @@ private errorOf(r: In) -> Result[ServerError, TernError]
     while j < m
       val k = r.str()?
       val v = r.str()?
-      if j > 0 and not (details(j - 1).0 < k) then return r.fail(
-        "error details not sorted by key with unique keys"
-      )
+      if j > 0 and not (details(j - 1).0 < k)
+        return r.fail("error details not sorted by key with unique keys")
       details.addOne((k, v))
       j += 1
     val span = if r.tag()?
@@ -571,6 +559,5 @@ private errorOf(r: In) -> Result[ServerError, TernError]
 // An area letter and four digits (§8.1 rule 1).
 private isErrorCode(code: string) -> bool
   val b = code.bytes
-  b.length == 5 and int('A') <= int(b(0)) <= int('Z') and b.drop(1).forall(
-    x -> int('0') <= int(x) <= int('9')
-  )
+  b.length == 5 and int('A') <= int(b(0)) <= int('Z') and b.drop(1).forall(x ->
+    int('0') <= int(x) <= int('9'))

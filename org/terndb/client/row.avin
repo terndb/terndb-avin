@@ -16,9 +16,8 @@ impl Row
 
   // The value at `index`, read as `T`.
   get[T: FromTern](index: int) -> Result[T, TernError]
-    if index < 0 or index >= values.length then return Err(
-      BadColumn(s"#$index", s"the row has ${values.length} columns")
-    )
+    if index < 0 or index >= values.length
+      return Err(BadColumn(s"#$index", s"the row has ${values.length} columns"))
     readAs[T](columns(index), values(index))
 
   // The value of the column `name`, read as `T`.
@@ -40,12 +39,10 @@ private readAs[T: FromTern](
     v: TernValue,
 ) -> Result[T, TernError] = T.fromTern(v) match
   Some(t) -> Ok(t)
-  None -> Err(
-    BadColumn(
-      column,
-      if v == Null then "it is null; read it as an Option" else s"it holds $v, not the type asked for",
-    )
-  )
+  None -> Err(BadColumn(
+    column,
+    if v == Null then "it is null; read it as an Option" else s"it holds $v, not the type asked for",
+  ))
 
 // A type a row can be read as. `derive FromRow` reads each field from the column named after it, or
 // the name its `@TernColumn` gives.
@@ -69,9 +66,10 @@ private columnOf(f: FieldShape) -> string = f.annotation[TernColumn]() match
 
 impl ShapeBuilder[TernError] for RowReader
   variant(t: TypeShape) -> Result[int, TernError] =
-    if t.variantCount == 1 then Ok(0) else Err(
-      BadColumn(t.name, "a type of several variants cannot be read from a row")
-    )
+    if t.variantCount == 1
+      Ok(0)
+    else
+      Err(BadColumn(t.name, "a type of several variants cannot be read from a row"))
 
   next(v: VariantShape) -> Result[Option[int], TernError]
     while cursor < v.fieldCount
@@ -85,6 +83,5 @@ impl ShapeBuilder[TernError] for RowReader
 impl RowReader
   field[F: FromTern](f: FieldShape) -> Result[F, TernError] = row.get[F](columnOf(f))
 
-  missing[F: FromTern](f: FieldShape) -> Result[F, TernError] = Err(
-    BadColumn(columnOf(f), "the result has no such column")
-  )
+  missing[F: FromTern](f: FieldShape) -> Result[F, TernError] =
+    Err(BadColumn(columnOf(f), "the result has no such column"))

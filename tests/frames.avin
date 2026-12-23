@@ -49,11 +49,8 @@ splitEveryOffset()
     assertEq(all(0).stream, long(7))
     assertEqAt(all(0).payload.toVector, payload.toVector, s"cut $cut")
     assert(not d.midFrame and not d.midMessage, s"cut $cut: octets left over")
-    if cut < octets.length then assertEqAt(
-      first.length,
-      0,
-      s"cut $cut: a message before its last octet",
-    )
+    if cut < octets.length
+      assertEqAt(first.length, 0, s"cut $cut: a message before its last octet")
     cut += 1
 
 @test("a message fed one octet at a time appears exactly when its last octet arrives")
@@ -75,12 +72,13 @@ oneOctetAtATime()
 
 @test("two messages in one piece both come out, in order")
 twoInOnePiece()
-  val octets = wire(TypePong, 0, payloadOf(0), 16).toVector ++ wire(
-    TypeComplete,
-    5,
-    payloadOf(3),
-    16,
-  ).toVector
+  val octets = wire(TypePong, 0, payloadOf(0), 16).toVector
+    ++ wire(
+      TypeComplete,
+      5,
+      payloadOf(3),
+      16,
+    ).toVector
   val d = Decoder()
   d.feed(octets.toArray())
   val got = drain(d).getOrElse(fail("refused"))
@@ -166,9 +164,7 @@ emptyMore()
   d.feed(Frame(TypeBatch, true, 1, Vector.empty[byte]()).encode())
   assertEq(codeOf(drain(d)), "W1007")
 
-@test(
-  "a connection that ends inside a header or a payload is W1001, between frames of a message W1007"
-)
+@test("a connection that ends inside a header or a payload is W1001, between frames of a message W1007")
 endedNow()
   val octets = wire(TypeBatch, 1, payloadOf(20), 8)
   for cut in [1, 15, 16, 17, 23]
