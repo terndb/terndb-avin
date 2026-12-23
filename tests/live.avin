@@ -372,11 +372,7 @@ prepareSqlTransactionStates() -> Result[unit, TernError]
   c.ping()?
   c.close()
 
-// TODO: un-ignore when terndb TLS on TCP lands
-@test(
-    "over TCP with TLS 1.3 SCRAM-SHA-256-PLUS binds the session and runs a query",
-    ignore: "terndb serve has no --listen on dev yet",
-)
+@test("over TCP with TLS 1.3 SCRAM-SHA-256-PLUS binds the session and runs a query")
 scramPlusOverTls() -> Result[unit, TernError]
   if not live() then return Ok(())
   val (s, pem) = startTlsServer("tls", 47365)
@@ -402,3 +398,22 @@ scramPlusOverTls() -> Result[unit, TernError]
     )))
     == "W3001")
   Ok(())
+
+// Over TLS the default offers `-plus` first and refuses a server's choice of plain SCRAM (`W3002`),
+// so a login that succeeds is one bound to the channel.
+@test("a default config logs in over TLS bound to the channel")
+defaultConfigOverTlsBinds() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val (s, pem) = startTlsServer("tlsdefault", 47366)
+  defer s.stop()
+  sleep(millis(200))
+  val config = TernConfig(
+    host = "localhost",
+    port = 47366,
+    password = Some(TestPassword),
+    trustedPem = Some(pem),
+  )
+  assert(not config.allowDowngrade)
+  val c = client.connect(config)?
+  assert(c.sql("SELECT 7::int64 AS n")?.rows(0).get[long]("n")? == 7)
+  c.close()

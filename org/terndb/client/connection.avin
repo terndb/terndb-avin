@@ -14,9 +14,9 @@ import avin.random.SecureRandom
 // reached over TCP with TLS 1.3, trusting the machine's authorities and `trustedPem`. `methods` are
 // the authentication methods offered, most preferred first: `scram-sha-256-plus` (TLS only, bound
 // to the connection by `tls-exporter`), `scram-sha-256` (each with `password`), `token` (with
-// `token`) and `peer` (Unix only). `-plus` is left out of what a Unix socket offers. Over TLS a server
-// that answers an offered `-plus` by choosing `scram-sha-256` is refused (`W3002`) unless
-// `allowDowngrade` is set (§2.4 rule 3).
+// `token`) and `peer` (Unix only). The default offers `-plus` then plain SCRAM. `-plus` is left out
+// of what a Unix socket offers. Over TLS a server that answers an offered `-plus` by choosing
+// `scram-sha-256` is refused (`W3002`) unless `allowDowngrade` is set (§2.4 rule 3).
 data TernConfig(
   socket: Option[string] = None,
   host: string = "localhost",
@@ -25,7 +25,7 @@ data TernConfig(
   database: string = "terndb",
   password: Option[string] = None,
   token: Option[string] = None,
-  methods: Vector[string] = ["scram-sha-256"],
+  methods: Vector[string] = ["scram-sha-256-plus", "scram-sha-256"],
   allowDowngrade: bool = false,
   application: string = "",
   trustedPem: Option[string] = None,

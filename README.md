@@ -36,11 +36,21 @@ connects to that Unix-domain socket; otherwise to `host:port` (default port 7365
 trusting the machine's authorities and `trustedPem`. `methods` lists the authentication methods
 offered, most preferred first: `scram-sha-256-plus` (TLS only: the exchange is bound to the
 connection by its RFC 9266 `tls-exporter` channel binding), `scram-sha-256` (each with
-`password`), `token` (with `token`) and `peer` (Unix only). A Unix socket leaves `-plus` out of
-what it offers. Over TLS, a server that answers an offered `-plus` by choosing `scram-sha-256` is
-refused with `W3002`, unless `allowDowngrade` is set. `defaults` sets the connection's isolation, durability and timeouts. The client offers
-wire 1.2; where a server negotiates 1.0 or 1.1, the SQL text calls fail with `C0010` before anything
-is sent.
+`password`), `token` (with `token`) and `peer` (Unix only). The default is
+`["scram-sha-256-plus", "scram-sha-256"]`: a password login over TLS is bound to its channel, and
+one over a Unix socket, which leaves `-plus` out of what it offers, is plain SCRAM. Over TLS, a
+server that answers an offered `-plus` by choosing `scram-sha-256` is refused with `W3002`, unless
+`allowDowngrade` is set. `defaults` sets the connection's isolation, durability and timeouts. The
+client offers wire 1.2; where a server negotiates 1.0 or 1.1, the SQL text calls fail with `C0010`
+before anything is sent.
+
+A TernDB server listens for TLS with
+`terndb serve --listen host:port --tls-cert chain.pem --tls-key key.pem`:
+
+```avin
+val config = TernConfig(host = "db.example.com", password = Some(pw), trustedPem = Some(pem))
+val c = client.connect(config)?
+```
 
 ## Requests
 

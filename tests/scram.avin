@@ -6,7 +6,7 @@ module tests
 // ones are RFC 7677's own.
 
 import org.terndb.client.{
-  Scram, ScramMethod, ScramPlusMethod, TokenMethod, PeerMethod, TernError, downgraded,
+  Scram, ScramMethod, ScramPlusMethod, TokenMethod, PeerMethod, TernConfig, TernError, downgraded,
   offeredMethods
 }
 
@@ -102,6 +102,12 @@ offeredByTransport()
   assertEq(offeredMethods([ScramPlusMethod], false), [])
   assertEq(offeredMethods([PeerMethod, ScramMethod], false), [PeerMethod, ScramMethod])
   assertEq(offeredMethods([], true), [])
+
+@test("the default config offers -plus then plain over TLS, and plain only over a Unix socket")
+defaultMethods()
+  val methods = TernConfig().methods
+  assertEq(offeredMethods(methods, true), [ScramPlusMethod, ScramMethod])
+  assertEq(offeredMethods(methods, false), [ScramMethod])
 
 @test("plain SCRAM chosen where -plus was offered is a downgrade, refused unless allowed")
 downgrade()
