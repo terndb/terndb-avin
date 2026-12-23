@@ -12,8 +12,11 @@ import avin.random.SecureRandom
 
 // Where and how to connect. `socket` names a Unix-domain socket; otherwise `host` and `port` are
 // reached over TCP with TLS 1.3, trusting the machine's authorities and `trustedPem`. `methods` are
-// the authentication methods offered, most preferred first: `scram-sha-256` (with `password`),
-// `token` (with `token`) and `peer` (Unix only).
+// the authentication methods offered, most preferred first: `scram-sha-256-plus` (TLS only, bound
+// to the connection by `tls-exporter`), `scram-sha-256` (each with `password`), `token` (with
+// `token`) and `peer` (Unix only). `-plus` is left out of what a Unix socket offers. Over TLS a server
+// that answers an offered `-plus` by choosing `scram-sha-256` is refused (`W3002`) unless
+// `allowDowngrade` is set (§2.4 rule 3).
 data TernConfig(
   socket: Option[string] = None,
   host: string = "localhost",
@@ -23,6 +26,7 @@ data TernConfig(
   password: Option[string] = None,
   token: Option[string] = None,
   methods: Vector[string] = ["scram-sha-256"],
+  allowDowngrade: bool = false,
   application: string = "",
   trustedPem: Option[string] = None,
   maxFrameSize: long = 1048576,
@@ -52,6 +56,8 @@ class Connection(
     private val input: StreamReader,
     private val output: StreamWriter,
     val config: TernConfig,
+    // The TLS connection's `tls-exporter` channel binding (RFC 9266); absent on a Unix socket.
+    private val channelBinding: Option[Vector[byte]] = None,
 )
   private val decoder = Decoder(true)
   private var serverMaxFrame: long = DefaultMaxFrame
@@ -136,17 +142,24 @@ class Connection(
     )
     Message.decode(env.kind, env.payload, wireMinor).mapErr(e -> broken(e))
 
+  // A fresh SCRAM exchange for `method`, if it is a SCRAM method: `-plus` binds it to the TLS
+  // connection's exporter.
+  private scramFor(method: string) -> Option[Scram]
+    val password = config.password.getOrElse("")
+    if method == ScramPlusMethod then channelBinding.map(b -> Scram(config.user, password, Some(b)))
+    elif method == ScramMethod then Some(Scram(config.user, password))
+    else None
+
   // Runs the handshake (§2.1).
   handshake() -> Result[unit, TernError]
     val c = config
-    if c.methods.isEmpty then return Err(Config("no authentication method offered"))
+    val methods = offeredMethods(c.methods, channelBinding.isDefined)
+    if methods.isEmpty then return Err(Config("no authentication method offered"))
     writeRaw(Preface.toArray())?
-    val scram = if c.methods(0).startsWith("scram-sha-256") then Some(
-      Scram(c.user, c.password.getOrElse(""))
-    ) else None
+    val scram = scramFor(methods(0))
     val initial: Option[Vector[byte]] = scram match
       Some(s) -> Some(s.first.bytes)
-      None -> if c.methods(0) == "token" then c.token.map(t -> t.bytes) else None
+      None -> if methods(0) == TokenMethod then c.token.map(t -> t.bytes) else None
     send(
       0,
       ClientHello(
@@ -155,7 +168,7 @@ class Connection(
         c.user,
         c.database,
         c.application,
-        c.methods,
+        methods,
         initial,
         c.maxFrameSize,
         c.defaults,
@@ -173,8 +186,16 @@ class Connection(
             )
           )
         )
-        if not c.methods.contains(method) then return Err(
+        if not methods.contains(method) then return Err(
           broken(Auth("W3002", s"the server chose `$method`, which was not offered"))
+        )
+        if downgraded(methods, method, c.allowDowngrade) then return Err(
+          broken(
+            Auth(
+              "W3002",
+              s"the server chose `$ScramMethod` where `$ScramPlusMethod` was offered over TLS",
+            )
+          )
         )
         if maxFrame < 65536 or maxFrame > long(int.MaxValue) then return Err(
           broken(Protocol("W1001", s"a max_frame_size of $maxFrame"))
@@ -184,12 +205,10 @@ class Connection(
       m -> return Err(broken(Protocol("W1004", s"$m where ServerHello was expected")))
     val (wm, wn, tm, tn, version, method, data) = hello
     var verifier: Option[Scram] = None
-    if method.startsWith("scram-sha-256")
-      val s = if method == c.methods(0) then scram.getOrElse(
-        Scram(c.user, c.password.getOrElse(""))
-      ) else Scram(c.user, c.password.getOrElse(""))
+    if scramFor(method) is Some(fresh)
+      val s = if method == methods(0) then scram.getOrElse(fresh) else fresh
       var serverFirst = data
-      if method != c.methods(0)
+      if method != methods(0)
         send(0, AuthResponse(s.first.bytes))?
         serverFirst = receiveOn(0)? match
           AuthChallenge(d) -> d
@@ -199,7 +218,7 @@ class Connection(
       )?
       send(0, AuthResponse(s.final(text).mapErr(e -> broken(e))?.bytes))?
       verifier = Some(s)
-    elif method == "token" and method != c.methods(0)
+    elif method == TokenMethod and method != methods(0)
       send(0, AuthResponse(c.token.getOrElse("").bytes))?
     receiveOn(0)? match
       Ready(id, role, inFlight, txns, maxMessage, _, catalog, final) ->
@@ -250,19 +269,27 @@ class Connection(
     params.map(p -> p.toTern),
   )
 
-  // `ExecuteSql` of `text` on the transaction `txn` (0 for an implicit one).
+  // `ExecuteSql` of `text` on the transaction `txn` (0 for an implicit one). The describing
+  // `PrepareSql` names the same transaction, so the text is typed against the catalog the statement
+  // then runs against, the transaction's own DDL included (§4.7 rule 1); it is answered before the
+  // `ExecuteSql` is sent, so the two reach the transaction in that order (§4.7 rule 8).
   sqlIn(txn: long, text: string, values: Vector[TernValue]) -> Result[QueryResult, TernError]
     needsSql("ExecuteSql")?
-    val types = if values.isEmpty then [] else prepared(0, PrepareSql(0, text))?.paramTypes
+    val types = if values.isEmpty then [] else prepared(0, PrepareSql(txn, 0, text))?.paramTypes
     val block = encodeParams(types, [values])?
     start(ExecuteSql(txn, None, ExecOptions(), text, block, None))?.collect()
 
-  // Prepares the SQL text `sql` under a new handle; its parameter types are the server's. Needs
-  // wire 1.2.
-  prepareSql(text: string) -> Result[PreparedStatement, TernError]
+  // Prepares the SQL text `sql` under a new handle, against the newest committed catalog; its
+  // parameter types are the server's. Needs wire 1.2.
+  prepareSql(text: string) -> Result[PreparedStatement, TernError] = prepareSqlIn(0, text)
+
+  // Prepares `text` under a new handle on the transaction `txn` (0 for none). Each request waits
+  // for its answer before the next is sent, so a `PrepareSql` on a transaction is ordered with that
+  // transaction's other requests (§4.7 rule 8).
+  prepareSqlIn(txn: long, text: string) -> Result[PreparedStatement, TernError]
     needsSql("PrepareSql")?
     val handle = newHandle()
-    prepared(handle, PrepareSql(handle, text))
+    prepared(handle, PrepareSql(txn, handle, text))
 
   // Fails, before anything is sent, where the negotiated wire version has no SQL text (§2.2 rule 6).
   private needsSql(what: string) -> Result[unit, TernError] =
@@ -362,6 +389,21 @@ class Connection(
     _ = input.close()
     Ok(())
 
+val ScramPlusMethod = "scram-sha-256-plus"
+val ScramMethod = "scram-sha-256"
+val TokenMethod = "token"
+val PeerMethod = "peer"
+
+// The methods a connection offers of those configured: `-plus` needs the TLS channel binding, so a
+// connection without one leaves it out.
+offeredMethods(configured: Vector[string], tls: bool) -> Vector[string] =
+  if tls then configured else configured.filter(m -> m != ScramPlusMethod)
+
+// Whether the server's choice of `chosen` is the downgrade from channel binding a client refuses
+// (§2.4 rule 3): plain SCRAM where `-plus` was offered.
+downgraded(offered: Vector[string], chosen: string, allowed: bool) -> bool =
+  not allowed and chosen == ScramMethod and offered.contains(ScramPlusMethod)
+
 private offered(versions: Vector[(long, long)], major: long, minor: long) -> bool =
   versions.exists(v -> v.0 == major and minor <= v.1)
 
@@ -384,6 +426,17 @@ class Transaction(val connection: Connection, val txn: long, val txid: long, val
   // Runs the SQL text `text` in the transaction.
   sql(text: string, params: ToTern*) -> Result[QueryResult, TernError] =
     connection.sqlIn(txn, text, params.map(p -> p.toTern))
+
+  // Prepares the SQL text `text` against the transaction's catalog, its own uncommitted DDL
+  // included. The handle outlives the transaction (§4.7 rule 7).
+  prepareSql(text: string) -> Result[PreparedStatement, TernError] =
+    connection.prepareSqlIn(txn, text)
+
+  // Runs a prepared statement in the transaction.
+  executePrepared(stmt: PreparedStatement, params: ToTern*) -> Result[QueryResult, TernError]
+    val block = encodeParams(stmt.paramTypes, [params.map(p -> p.toTern)])?
+    connection.start(ExecutePrepared(txn, None, ExecOptions(), ByHandle(stmt.handle), block))?
+      .collect()
 
   // Commits, answering the commit number (absent for a transaction that wrote nothing).
   commit() -> Result[Option[long], TernError]
@@ -525,8 +578,10 @@ connect(config: TernConfig) -> Result[Connection, TernError]
         config.host,
         settings.offer(["terndb"]).versions(Tls13, Tls13),
       ).mapErr(e -> Tls(e))?
+      // Taken before the split, which leaves the connection no exporter to ask.
+      val binding = secured.channelBinding().mapErr(e -> Io(e))?.toVector
       val (r, w) = secured.split()
-      Connection(r, w, config)
+      Connection(r, w, config, Some(binding))
   c.handshake() match
     Ok(_) -> Ok(c)
     Err(e) ->
@@ -534,14 +589,25 @@ connect(config: TernConfig) -> Result[Connection, TernError]
       _ = c.close()
       Err(e)
 
-// One SCRAM-SHA-256 exchange without channel binding (§2.4 rule 5): the user is sent in `n=`, and
-// the password is used as its UTF-8 octets, without SASLprep.
-private class Scram(private val user: string, private val password: string)
-  private val nonce = toBase64(SecureRandom.nextBytes(18).toVector)
-  private val firstBare = s"n=$user,r=$nonce"
+// One SCRAM-SHA-256 exchange (§2.4 rule 5): with `binding`, the TLS connection's `tls-exporter`
+// octets, it is SCRAM-SHA-256-PLUS, opening with the GS2 header `p=tls-exporter,,` and sending the
+// header and the octets as its channel binding; without, the header is `n,,`. The user is sent in
+// `n=` as a `saslname`, and the password is used as its UTF-8 octets, without SASLprep. `nonce` is
+// the client's nonce, random unless a test fixes it.
+class Scram(
+    private val user: string,
+    private val password: string,
+    private val binding: Option[Vector[byte]] = None,
+    private val nonce: string = toBase64(SecureRandom.nextBytes(18).toVector),
+)
+  private val gs2 = if binding.isDefined then "p=tls-exporter,," else "n,,"
+  private val firstBare = s"n=${saslname(user)},r=$nonce"
   private var serverSignature: Vector[byte] = []
 
-  first -> string = "n,," + firstBare
+  first -> string = gs2 + firstBare
+
+  // The `c=` attribute: the GS2 header, then for `-plus` the binding's octets, in base64.
+  private channel -> string = toBase64(gs2.bytes ++ binding.getOrElse([]))
 
   final(serverFirst: string) -> Result[string, TernError]
     var combined = ""
@@ -555,7 +621,7 @@ private class Scram(private val user: string, private val password: string)
       elif part.startsWith("i=") then iterations = part.slice(
         2,
         part.byteLength,
-      ).toIntOption().getOrElse(0)
+      ).toIntOption.getOrElse(0)
     if not combined.startsWith(nonce) or combined.byteLength <= nonce.byteLength then return Err(
       Auth("W3001", "the server's SCRAM nonce does not extend the client's")
     )
@@ -565,7 +631,7 @@ private class Scram(private val user: string, private val password: string)
     val salted = pbkdf2HmacSha256(password.bytes, salt, iterations, 32)
     val clientKey = hmacSha256(salted, "Client Key".bytes)
     val storedKey = sha256(clientKey)
-    val withoutProof = "c=biws,r=" + combined
+    val withoutProof = s"c=$channel,r=$combined"
     val authMessage = firstBare + "," + serverFirst + "," + withoutProof
     val clientSignature = hmacSha256(storedKey, authMessage.bytes)
     val proof = Vector.tabulate(
@@ -586,3 +652,6 @@ private class Scram(private val user: string, private val password: string)
       Auth("W3001", "the server's SCRAM signature is wrong")
     )
     Ok(())
+
+// A SCRAM `saslname`: `=` and `,` escaped (RFC 5802 §5.1).
+private saslname(user: string) -> string = user.replace("=", "=3D").replace(",", "=2C")

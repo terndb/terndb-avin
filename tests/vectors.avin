@@ -113,6 +113,7 @@ acceptVectors()
     "goodbye",
     "execute-sql",
     "prepare-sql",
+    "prepare-sql-describe-only",
     "prepared-params",
   ]
     roundTrip(name)
@@ -156,7 +157,24 @@ sqlMessagesBelowOneTwo()
     val envs = envelopes(load(name)).getOrElse([])
     assertEqAt(codeOf(Message.decode(envs(0).kind, envs(0).payload, 0)), "W1001", name)
     assertEqAt(codeOf(Message.decode(envs(0).kind, envs(0).payload, 1)), "W1001", name)
-  assertEq(roundTrip("prepare-sql"), [PrepareSql(7, "SELECT 1")])
+  assertEq(roundTrip("prepare-sql"), [PrepareSql(3, 7, "SELECT 1")])
+
+@test("prepare-sql-describe-only is txn 0 and handle 0")
+prepareSqlDescribeOnly()
+  assertEq(roundTrip("prepare-sql-describe-only"), [PrepareSql(0, 0, "SELECT 1")])
+
+@test("PrepareSql encodes txn, then handle, then sql")
+prepareSqlFieldOrder()
+  val m = PrepareSql(300, 7, "x")
+  assertEq(m.encode().toVector, [byte(0xac), byte(0x02), byte(7), byte(1), byte('x')])
+  Message.decode(0x15, m.encode(), 2) match
+    Ok(back) -> assertEq(back, m)
+    Err(e) -> fail(s"$e")
+
+@test("a PrepareSql without its txn, the shape before it carried one, is W1001")
+prepareSqlWithoutTxn()
+  val old = [byte(7), byte(8)] ++ "SELECT 1".bytes
+  assertEq(codeOf(Message.decode(0x15, old.toArray(), 2)), "W1001")
 
 @test(
   "params-trailing-octets is a well-formed Execute at the message layer (the server refuses its params)"

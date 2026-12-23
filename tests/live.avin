@@ -125,11 +125,7 @@ savepoints() -> Result[unit, TernError]
     Ok(_) -> fail("an unknown savepoint was accepted")
   c.close()
 
-// TODO: un-ignore when terndb serve sends Goodbye on SIGTERM (wire-protocol.md §5 rule 5)
-@test(
-    "a server that goes away mid-session fails the next request without hanging",
-    ignore: "after SIGTERM terndb serve still answers Ping on an open connection 500 ms later",
-)
+@test("a server that goes away mid-session fails the next request without hanging")
 serverGone() -> Result[unit, TernError]
   if not live() then return Ok(())
   val s = startServer("gone")
@@ -322,3 +318,89 @@ preparedShapeChange() -> Result[unit, TernError]
   c.sql("ALTER TABLE t ADD COLUMN x int64")?
   assert(codeOf(c.executePrepared(p)) == "W2007")
   c.close()
+
+@test("PrepareSql on a transaction sees its uncommitted DDL; with txn 0 it sees the committed catalog")
+prepareSqlInTransaction() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val s = startServer("preptx")
+  defer s.stop()
+  val c = s.connect()?
+  val t = c.begin()?
+  t.sql("CREATE TABLE u (id int64 PRIMARY KEY)")?
+  val p = t.prepareSql("SELECT id FROM u WHERE id = $1")?
+  assert(p.paramTypes.map(x -> x.base) == [I64], s"${p.paramTypes}")
+  assert(t.executePrepared(p, 1)?.rows.isEmpty)
+  assert(codeOf(c.prepareSql("SELECT id FROM u")) == "Q2001")
+  t.rollback()?
+  c.close()
+
+@test("SQL text with parameters on a table the transaction created is described in that transaction")
+sqlParamsOnNewTable() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val s = startServer("sqlnew")
+  defer s.stop()
+  val c = s.connect()?
+  val t = c.begin()?
+  t.sql("CREATE TABLE u (id int64 PRIMARY KEY)")?
+  assert(t.sql("INSERT INTO u (id) VALUES ($1)", 4)?.counts == [1])
+  assert(t.sql("SELECT id FROM u WHERE id = $1", 4)?.rows(0).get[long]("id")? == 4)
+  t.commit()?
+  assert(c.sql("SELECT id FROM u")?.rows.length == 1)
+  c.close()
+
+@test("a handle PrepareSql registers on a transaction outlives it")
+prepareSqlHandleOutlivesTransaction() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val s = startServer("prepout")
+  defer s.stop()
+  val c = s.connect()?
+  val t = c.begin()?
+  val p = t.prepareSql("SELECT $1::int64 AS n")?
+  t.commit()?
+  assert(c.executePrepared(p, 6)?.rows(0).get[long]("n")? == 6)
+  c.closePrepared(p)?
+  c.close()
+
+@test("PrepareSql on an aborted transaction is W2003, on a finished one W2001; a failed one aborts")
+prepareSqlTransactionStates() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val s = startServer("prepstate")
+  defer s.stop()
+  val c = s.connect()?
+  val t = c.begin()?
+  assert(codeOf(t.prepareSql("SELECT * FROM missing")) == "Q2001")
+  assert(codeOf(t.prepareSql("SELECT 1::int64 AS n")) == "W2003")
+  t.rollback()?
+  assert(codeOf(t.prepareSql("SELECT 1::int64 AS n")) == "W2001")
+  c.ping()?
+  c.close()
+
+// TODO: un-ignore when terndb TLS on TCP lands
+@test(
+    "over TCP with TLS 1.3 SCRAM-SHA-256-PLUS binds the session and runs a query",
+    ignore: "terndb serve has no --listen on dev yet",
+)
+scramPlusOverTls() -> Result[unit, TernError]
+  if not live() then return Ok(())
+  val (s, pem) = startTlsServer("tls", 47365)
+  defer s.stop()
+  sleep(millis(200))
+  val config = TernConfig(
+    host = "localhost",
+    port = 47365,
+    password = Some(TestPassword),
+    trustedPem = Some(pem),
+    methods = ["scram-sha-256-plus", "scram-sha-256"],
+  )
+  val c = client.connect(config)?
+  c.ping()?
+  assert(c.sql("SELECT 7::int64 AS n")?.rows(0).get[long]("n")? == 7)
+  c.close()?
+  assert(codeOf(client.connect(TernConfig(
+    host = "localhost",
+    port = 47365,
+    password = Some("wrong"),
+    trustedPem = Some(pem),
+    methods = ["scram-sha-256-plus"],
+  ))) == "W3001")
+  Ok(())

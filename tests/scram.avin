@@ -1,0 +1,104 @@
+module tests
+
+// SCRAM-SHA-256 and SCRAM-SHA-256-PLUS (`wire-protocol.md` §2.4) on fixed inputs: RFC 7677's user,
+// password, nonces, salt and count, and for `-plus` a fake 32-byte `tls-exporter` binding (the octets
+// 0 to 31). The `-plus` values were computed independently from RFC 5802's definitions; the plain
+// ones are RFC 7677's own.
+
+import org.terndb.client.{
+  Scram, ScramMethod, ScramPlusMethod, TokenMethod, PeerMethod, TernError, downgraded,
+  offeredMethods
+}
+
+private val ClientNonce = "rOprNGfwEbeRWgbNEkqO"
+private val ServerFirst =
+  "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096"
+private val Combined = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+private val Binding = Vector.tabulate(32, i -> byte(i))
+private val PlusChannel = "c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+private val PlusFinal = s"$PlusChannel,$Combined,p=QC6CS20quADQRb3mT99YUH+n3VJxUvzuK0K0E1Vrs2M="
+private val PlusServerFinal = "v=2GiAgapEppLVlUXbxUDksL3VgYHzuqiK5tR4mhJGgvs="
+private val PlainServerFinal = "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+
+private plus(binding: Vector[byte] = Binding) -> Scram =
+  Scram("user", "pencil", Some(binding), ClientNonce)
+
+@test("scram-sha-256: RFC 7677's client-first, client-final and server signature")
+plainRfc7677() -> Result[unit, TernError]
+  val s = Scram("user", "pencil", None, ClientNonce)
+  assertEq(s.first, "n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+  assertEq(
+    s.final(ServerFirst)?,
+    s"c=biws,$Combined,p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=",
+  )
+  s.verify(PlainServerFinal)
+
+@test("scram-sha-256-plus opens with the GS2 header p=tls-exporter,,")
+plusClientFirst()
+  assertEq(plus().first, "p=tls-exporter,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+
+@test("scram-sha-256-plus: client-final binds the header and the exporter's octets; signature verifies")
+plusFinal() -> Result[unit, TernError]
+  val s = plus()
+  assertEq(s.final(ServerFirst)?, PlusFinal)
+  s.verify(PlusServerFinal)
+
+@test("scram-sha-256-plus: one altered binding bit changes c= and the proof")
+plusAlteredBinding() -> Result[unit, TernError]
+  val altered = Vector.tabulate(32, i -> byte(if i == 31 then 30 else i))
+  val s = plus(altered)
+  val final = s.final(ServerFirst)?
+  assert(final != PlusFinal, final)
+  assert(final.startsWith("c=cD10bHMtZXhwb3J0ZXIsLAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4e,"), final)
+  assertEq(codeOf(s.verify(PlusServerFinal)), "W3001")
+  s.verify("v=/pV1ANPaEggbd9AqdlpLYKCrlNmkBZFzf/CKFloH2Yo=")
+
+@test("scram-sha-256-plus refuses the plain exchange's server signature, and plain refuses plus's")
+crossedSignatures() -> Result[unit, TernError]
+  val p = plus()
+  _ = p.final(ServerFirst)?
+  assertEq(codeOf(p.verify(PlainServerFinal)), "W3001")
+  val s = Scram("user", "pencil", None, ClientNonce)
+  _ = s.final(ServerFirst)?
+  assertEq(codeOf(s.verify(PlusServerFinal)), "W3001")
+  Ok(())
+
+@test("a server signature checked before client-final, or not v=, or not base64, is W3001")
+badServerFinal() -> Result[unit, TernError]
+  assertEq(codeOf(plus().verify(PlusServerFinal)), "W3001")
+  val s = plus()
+  _ = s.final(ServerFirst)?
+  assertEq(codeOf(s.verify("e=invalid-proof")), "W3001")
+  assertEq(codeOf(s.verify("v=***")), "W3001")
+  assertEq(codeOf(s.verify("")), "W3001")
+  Ok(())
+
+@test("a server nonce that does not extend the client's, or no salt or count, is W3001")
+badServerFirst()
+  assertEq(codeOf(plus().final("r=other,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")), "W3001")
+  assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqO,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")), "W3001")
+  assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,i=4096")), "W3001")
+  assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==")), "W3001")
+  assertEq(codeOf(plus().final("r=rOprNGfwEbeRWgbNEkqOx,s=W22ZaJ0SNY7soEsUEjb6gQ==,i=0")), "W3001")
+
+@test("a user with = and , is sent as a saslname")
+saslnameEscapes()
+  assertEq(Scram("a=b,c", "pw", None, "N").first, "n,,n=a=3Db=2Cc,r=N")
+  assertEq(Scram("a=b,c", "pw", Some(Binding), "N").first, "p=tls-exporter,,n=a=3Db=2Cc,r=N")
+
+@test("-plus is offered over TLS and left out on a Unix socket, wherever it stands in the list")
+offeredByTransport()
+  assertEq(offeredMethods([ScramPlusMethod, ScramMethod], true), [ScramPlusMethod, ScramMethod])
+  assertEq(offeredMethods([ScramPlusMethod, ScramMethod], false), [ScramMethod])
+  assertEq(offeredMethods([TokenMethod, ScramPlusMethod], false), [TokenMethod])
+  assertEq(offeredMethods([ScramPlusMethod], false), [])
+  assertEq(offeredMethods([PeerMethod, ScramMethod], false), [PeerMethod, ScramMethod])
+  assertEq(offeredMethods([], true), [])
+
+@test("plain SCRAM chosen where -plus was offered is a downgrade, refused unless allowed")
+downgrade()
+  assert(downgraded([ScramPlusMethod, ScramMethod], ScramMethod, false))
+  assert(not downgraded([ScramPlusMethod, ScramMethod], ScramMethod, true))
+  assert(not downgraded([ScramPlusMethod, ScramMethod], ScramPlusMethod, false))
+  assert(not downgraded([ScramMethod], ScramMethod, false))
+  assert(not downgraded([ScramPlusMethod, TokenMethod], TokenMethod, false))

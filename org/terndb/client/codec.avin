@@ -5,9 +5,6 @@ module org.terndb.client
 // `str`, `bin`, `opt` and `list`. A `uvar` is held as a `long`; one past 2^63 - 1 is refused, since
 // no count, handle or id the protocol carries comes near it.
 
-// `x` shifted right by `k` bits with zeros coming in at the top.
-private unsignedShift(x: long, k: long) -> long = (x >> k) & ((long(1) << (64 - k)) -% 1)
-
 // Bytes being put together for the wire.
 class Out()
   private val bytes = Buffer[byte]()
@@ -54,7 +51,7 @@ class Out()
     var rest = bits
     while (rest & ~0x7f) != 0
       bytes.addOne(byte(int.wrap((rest & 0x7f) | 0x80)))
-      rest = unsignedShift(rest, 7)
+      rest = rest >>> 7
     bytes.addOne(byte(int.wrap(rest)))
     self
 
@@ -170,7 +167,7 @@ class In(val data: Array[byte], val code: string = "W1001")
 
   svar() -> Result[long, TernError]
     val z = uvarBits()?
-    Ok((unsignedShift(z, 1)) ^ (-(z & 1)))
+    Ok((z >>> 1) ^ (-(z & 1)))
 
   // A `uvar` that must fit in an int, as a count or length does.
   count() -> Result[int, TernError]

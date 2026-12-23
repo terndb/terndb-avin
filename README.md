@@ -1,7 +1,7 @@
 # terndb-avin
 
 A TernDB client for Avin, written in Avin: TernDB's native wire protocol over a Unix-domain socket
-or TCP with direct TLS 1.3 (ALPN `terndb`), SCRAM-SHA-256, token and peer authentication, tree, SQL
+or TCP with direct TLS 1.3 (ALPN `terndb`), SCRAM-SHA-256(-PLUS), token and peer authentication, tree, SQL
 and prepared requests with typed parameters, the nested columnar result format decoded into values
 and derived row types, transactions with savepoints, cancellation and credit, and a connection pool
 for servers whose handlers run on many lightweight threads.
@@ -34,8 +34,11 @@ main() -> Result[unit, TernError]
 `client.connect(TernConfig(...))` opens a connection and runs the handshake. With `socket` set it
 connects to that Unix-domain socket; otherwise to `host:port` (default port 7365) over TLS 1.3,
 trusting the machine's authorities and `trustedPem`. `methods` lists the authentication methods
-offered, most preferred first: `scram-sha-256` (with `password`), `token` (with `token`) and `peer`
-(Unix only). `defaults` sets the connection's isolation, durability and timeouts. The client offers
+offered, most preferred first: `scram-sha-256-plus` (TLS only: the exchange is bound to the
+connection by its RFC 9266 `tls-exporter` channel binding), `scram-sha-256` (each with
+`password`), `token` (with `token`) and `peer` (Unix only). A Unix socket leaves `-plus` out of
+what it offers. Over TLS, a server that answers an offered `-plus` by choosing `scram-sha-256` is
+refused with `W3002`, unless `allowDowngrade` is set. `defaults` sets the connection's isolation, durability and timeouts. The client offers
 wire 1.2; where a server negotiates 1.0 or 1.1, the SQL text calls fail with `C0010` before anything
 is sent.
 
@@ -44,10 +47,10 @@ is sent.
 | Call | Sends |
 |---|---|
 | `c.execute(envelope, params*)` | `Execute` of a query-tree envelope; the parameters are encoded by the types the envelope declares |
-| `c.sql(text, params*)` | `ExecuteSql` (wire 1.2); with parameters, a `PrepareSql` with handle 0 first, whose `Prepared.params` gives the types they are encoded by |
-| `c.prepare(envelope)`, `c.prepareSql(text)` | `Prepare` / `PrepareSql` (wire 1.2) under a new handle |
+| `c.sql(text, params*)` | `ExecuteSql` (wire 1.2); with parameters, a `PrepareSql` with handle 0 on the same transaction first, whose `Prepared.params` gives the types they are encoded by |
+| `c.prepare(envelope)`, `c.prepareSql(text)` | `Prepare` / `PrepareSql` (wire 1.2, txn 0: the newest committed catalog) under a new handle |
 | `c.executePrepared(stmt, params*)`, `c.closePrepared(stmt)` | `ExecutePrepared` / `ClosePrepared` |
-| `c.begin(options)` then `t.execute`, `t.sql`, `t.savepoint`, `t.rollbackTo`, `t.release`, `t.commit`, `t.rollback` | an explicit transaction |
+| `c.begin(options)` then `t.execute`, `t.sql`, `t.prepareSql`, `t.executePrepared`, `t.savepoint`, `t.rollbackTo`, `t.release`, `t.commit`, `t.rollback` | an explicit transaction |
 | `c.transaction(t -> ...)` | commits where the body succeeds, rolls back where it fails |
 | `c.transactionStatus(txid)` | resolves an unknown commit outcome |
 | `c.ping()` | `Ping`, waiting for its `Pong` |
@@ -94,6 +97,4 @@ lent out, and so for the queries in flight on them, to come back.
 
 ## Not yet
 
-- `scram-sha-256-plus`: Avin's TLS client exposes no TLS exporter (RFC 9266), so channel binding is
-  not offered.
 - Compressed batches (`zstd`) are never asked for.

@@ -67,7 +67,7 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
     (Scalar(5, _), Float(x)) -> o.u32(long(x.toBits32) & 0xffffffff)
     (Scalar(6, _), Float(x)) -> o.u64(x.toBits)
     (Scalar(7, args), Decimal(d)) ->
-      if args(0) > 38 then o.str(d.toString())
+      if args(0) > 38 then o.str(d.toString)
       else int128(
         o,
         d.round(int(args(1))).unscaled * pow10(int(args(1)) - d.round(int(args(1))).scale),
@@ -76,7 +76,7 @@ encodeValue(o: Out, t: TernType, v: TernValue) -> Result[unit, string]
       o,
       BigInt(n) * pow10(int(args(1))),
     )?
-    (Scalar(27, _), Decimal(d)) -> o.str(d.toString())
+    (Scalar(27, _), Decimal(d)) -> o.str(d.toString)
     (Scalar(27, _), Int(n)) -> o.str(s"$n")
     (
       Scalar(k, _),

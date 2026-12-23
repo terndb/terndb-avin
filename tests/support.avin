@@ -45,6 +45,36 @@ startServer(name: string) -> Server
     tries += 1
   Server(child, socket)
 
+// A server on a fresh socket that also listens on `127.0.0.1:port` over TLS 1.3, with a
+// self-signed certificate for `localhost` made by `openssl`; the certificate's PEM comes back with
+// it, for the client to trust.
+startTlsServer(name: string, port: int) -> (Server, string)
+  val bin = process.env("TERNDB_BIN").getOrElse(fail("TERNDB_BIN is not set"))
+  val dir = process.env("TERNDB_TEST_DIR").getOrElse("/tmp")
+  serial += 1
+  val socket = s"$dir/t-$name-$serial.sock"
+  val cert = s"$dir/t-$name-$serial.crt"
+  val key = s"$dir/t-$name-$serial.key"
+  _ = fs.remove(socket)
+  val made = Command(
+    "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=localhost", "-addext",
+    "subjectAltName=DNS:localhost",
+  ).toFile("/dev/null").run()
+  if not (made is Ok(_)) then fail(s"openssl: $made")
+  val pem = fs.readText(cert).getOrElse(fail("no certificate"))
+  val child = Command(
+    bin, "serve", "--socket", socket, "--listen", s"127.0.0.1:$port", "--tls-cert", cert,
+    "--tls-key", key,
+  ).withEnv("TERNDB_PASSWORD", TestPassword).toFile("/dev/null").start().getOrElse(
+    fail("the server does not start")
+  )
+  var tries = 0
+  while tries < 200 and not fs.exists(socket)
+    sleep(millis(25))
+    tries += 1
+  (Server(child, socket), pem)
+
 // A `node`: its kind, then its payload as `bin`.
 node(kind: int, payload: Out) -> Out = Out().uvar(long(kind)).bin(payload.toArray())
 

@@ -81,7 +81,8 @@ data Message
       params: Vector[byte],
       prepareAs: Option[long],
   )
-  PrepareSql(handle: long, sql: string)
+  // `txn` 0 is no transaction: the text is translated against the newest committed catalog.
+  PrepareSql(txn: long, handle: long, sql: string)
   Begin(txn: long, options: TxnOptions)
   Commit(txn: long)
   Rollback(txn: long)
@@ -186,7 +187,7 @@ impl Message
     ExecutePrepared(_, _, _, _, _) -> TypeExecutePrepared
     ClosePrepared(_) -> TypeClosePrepared
     ExecuteSql(_, _, _, _, _, _) -> TypeExecuteSql
-    PrepareSql(_, _) -> TypePrepareSql
+    PrepareSql(_, _, _) -> TypePrepareSql
     Begin(_, _) -> TypeBegin
     Commit(_) -> TypeCommit
     Rollback(_) -> TypeRollback
@@ -256,7 +257,7 @@ impl Message
       ExecuteSql(txn, implicit, options, sql, params, prepareAs) ->
         head(o, txn, implicit, options)
         o.str(sql).binV(params).optUvar(prepareAs)
-      PrepareSql(h, sql) -> o.uvar(h).str(sql)
+      PrepareSql(txn, h, sql) -> o.uvar(txn).uvar(h).str(sql)
       Begin(txn, t) ->
         o.uvar(txn)
         txnOptions(o, t)
@@ -406,7 +407,7 @@ object Message
         val implicit = implicitOf(r)?
         val options = execOptionsOf(r)?
         ExecuteSql(txn, implicit, options, r.str()?, r.binV()?, r.optUvar()?)
-      0x15 -> PrepareSql(r.uvar()?, r.str()?)
+      0x15 -> PrepareSql(r.uvar()?, r.uvar()?, r.str()?)
       0x20 -> Begin(r.uvar()?, txnOptionsOf(r)?)
       0x21 -> Commit(r.uvar()?)
       0x22 -> Rollback(r.uvar()?)
